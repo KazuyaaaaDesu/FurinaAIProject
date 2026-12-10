@@ -75,6 +75,10 @@
         "top_p": 0.9,
         "num_ctx": 8192,
         "num_predict": 40
+      },
+      "emotion": {
+        "temperature": 0,
+        "num_predict": 40
       }
     },
     "discord": {

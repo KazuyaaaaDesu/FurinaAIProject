@@ -1,6 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { chatAgent } from "../../apps/discord-bot/src/agent-api.js";
+import { resetTextHistory } from "../../apps/discord-bot/src/history.js";
+
+test("Discord !lumi reset removes text history without clearing voice history", () => {
+  const histories = new Map([
+    ["text:guild-a:user-a", [{ role: "user", content: "text" }]],
+    ["voice:guild-a:user-a", [{ role: "user", content: "voice" }]],
+    ["text:guild-b:user-a", [{ role: "user", content: "other guild" }]],
+  ]);
+  assert.equal(resetTextHistory(histories, "guild-a", "user-a"), true);
+  assert.equal(histories.has("text:guild-a:user-a"), false);
+  assert.equal(histories.has("voice:guild-a:user-a"), true);
+  assert.equal(histories.has("text:guild-b:user-a"), true);
+});
 
 test("Discord chat adapter keeps text and voice sessions distinct", async () => {
   const requests = [];

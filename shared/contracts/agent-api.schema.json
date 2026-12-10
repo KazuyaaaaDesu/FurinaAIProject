@@ -88,6 +88,23 @@
           "maxItems": 8,
           "uniqueItems": true,
           "items": { "type": "string", "pattern": "^[a-z0-9-]{1,64}$" }
+        },
+        "manualSkillId": {
+          "type": ["string", "null"],
+          "pattern": "^[a-z0-9-]{1,64}$",
+          "description": "Conversation-scoped skill selection. Null or omitted uses automatic selection."
+        },
+        "conversationContext": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mood": {
+              "type": "string",
+              "enum": ["neutral", "happy", "pout", "shy", "smug", "surprised", "sparkle"]
+            },
+            "summary": { "type": "string", "maxLength": 4000 },
+            "instructions": { "type": "string", "maxLength": 8000 }
+          }
         }
       }
     },
@@ -122,7 +139,78 @@
         },
         "model": { "type": "string" },
         "finishReason": { "type": "string", "enum": ["stop", "length", "unknown"] },
-        "warnings": { "type": "array", "items": { "type": "string" } }
+        "warnings": { "type": "array", "items": { "type": "string" } },
+        "skillTrace": { "$ref": "#/$defs/skillTrace" }
+      }
+    },
+    "skillTrace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "activationMode",
+        "available",
+        "selected",
+        "loadedInstructions",
+        "skillMdLoaded",
+        "loadedResources",
+        "instructionsIncludedInRequest"
+      ],
+      "properties": {
+        "activationMode": { "type": "string", "enum": ["manual", "automatic"] },
+        "available": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillSummary" }
+        },
+        "selected": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "name", "reason", "automatic"],
+            "properties": {
+              "id": { "type": "string" },
+              "name": { "type": "string" },
+              "reason": { "type": "string", "maxLength": 500 },
+              "automatic": { "type": "boolean" }
+            }
+          }
+        },
+        "loadedInstructions": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "skillMdLoaded": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "loadedResources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["skillId", "path", "mediaType"],
+            "properties": {
+              "skillId": { "type": "string" },
+              "path": { "type": "string" },
+              "mediaType": { "type": "string" }
+            }
+          }
+        },
+        "instructionsIncludedInRequest": { "type": "boolean" },
+        "warnings": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "skillSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "description"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string", "maxLength": 1024 }
       }
     },
     "emotionRequest": {
@@ -384,6 +472,48 @@
       "properties": {
         "requestId": { "$ref": "#/$defs/requestId" },
         "text": { "type": "string", "minLength": 1 }
+      }
+    },
+    "sseSkillEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requestId",
+        "activationMode",
+        "available",
+        "selected",
+        "loadedInstructions",
+        "skillMdLoaded",
+        "loadedResources",
+        "instructionsIncludedInRequest"
+      ],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/requestId" },
+        "activationMode": {
+          "$ref": "#/$defs/skillTrace/properties/activationMode"
+        },
+        "available": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillSummary" }
+        },
+        "selected": { "$ref": "#/$defs/skillTrace/properties/selected" },
+        "loadedInstructions": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "skillMdLoaded": {
+          "$ref": "#/$defs/skillTrace/properties/skillMdLoaded"
+        },
+        "loadedResources": {
+          "$ref": "#/$defs/skillTrace/properties/loadedResources"
+        },
+        "instructionsIncludedInRequest": {
+          "$ref": "#/$defs/skillTrace/properties/instructionsIncludedInRequest"
+        },
+        "warnings": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
       }
     },
     "sseTerminalEvent": {

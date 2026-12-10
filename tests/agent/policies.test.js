@@ -90,6 +90,22 @@ test("chat validation rejects invalid client/channel, unknown properties and mal
     }, config),
     (error) => error instanceof AgentError && error.code === "IMAGE_INVALID",
   );
+  assert.equal(
+    validateChatRequest({ ...request, manualSkillId: "general-assistant" }, config).manualSkillId,
+    "general-assistant",
+  );
+  assert.equal(
+    validateChatRequest({ ...request, manualSkillId: null }, config).manualSkillId,
+    null,
+  );
+  assert.throws(
+    () => validateChatRequest({ ...request, manualSkillId: "not-allowed" }, config),
+    (error) => error instanceof AgentError && error.code === "SKILL_FORBIDDEN",
+  );
+  assert.throws(
+    () => validateChatRequest({ ...request, manualSkillId: "../outside" }, config),
+    (error) => error instanceof AgentError && error.code === "SKILL_INVALID",
+  );
 });
 
 test("chat response contract rejects malformed server output", () => {
@@ -112,6 +128,7 @@ test("chat response contract rejects malformed server output", () => {
 
 test("published JSON schemas parse and declare versioned request/response shapes", async () => {
   const schema = JSON.parse(await readFile(path.join(ROOT, "shared/contracts/agent-api.schema.json"), "utf8"));
+  const conversationSchema = JSON.parse(await readFile(path.join(ROOT, "shared/contracts/conversation-storage.schema.json"), "utf8"));
   const toolSchema = JSON.parse(await readFile(path.join(ROOT, "shared/contracts/tool.schema.json"), "utf8"));
   assert.equal(schema.$schema, "https://json-schema.org/draft/2020-12/schema");
   assert.ok(schema.$defs.chatRequest);
@@ -132,5 +149,13 @@ test("published JSON schemas parse and declare versioned request/response shapes
   assert.ok(schema.$defs.sseDeltaEvent);
   assert.ok(schema.$defs.sseTerminalEvent);
   assert.ok(schema.$defs.sseErrorEvent);
+  assert.ok(schema.$defs.chatRequest.properties.conversationContext);
+  assert.ok(schema.$defs.chatRequest.properties.manualSkillId);
+  assert.ok(schema.$defs.chatResponse.properties.skillTrace);
+  assert.ok(schema.$defs.skillTrace.properties.loadedResources);
+  assert.ok(schema.$defs.skillTrace.properties.instructionsIncludedInRequest);
+  assert.equal(conversationSchema.$defs.store.properties.version.const, 1);
+  assert.equal(conversationSchema.$defs.conversation.required, undefined);
+  assert.ok(conversationSchema.$defs.newConversation.required.includes("mood"));
   assert.equal(toolSchema.properties.readOnly.const, true);
 });

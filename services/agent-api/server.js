@@ -32,6 +32,14 @@ export async function createAgentServer({
   const skillRegistry = skills ?? await loadSkillRegistry(projectRoot, {
     registeredToolIds: toolRegistry.registeredIds(),
   });
+  console.info(JSON.stringify({
+    event: "skills-discovered",
+    skills: Object.values(resolvedConfig.clientPolicies)
+      .flatMap((policy) => skillRegistry.listFor("", policy.allowedSkillIds))
+      .filter((skill, index, list) =>
+        list.findIndex((entry) => entry.id === skill.id) === index)
+      .map(({ id, name, description }) => ({ id, name, description })),
+  }));
   const agentCore = agent ?? new LumiAgent({
     config: resolvedConfig,
     projectRoot,
@@ -117,6 +125,29 @@ export async function createAgentServer({
         skills: skillRegistry.listFor(clientId, policy.allowedSkillIds),
       });
     }
+    const resourceMatch = url.pathname.match(
+      /^\/api\/v1\/skills\/([a-z0-9-]{1,64})\/resources\/(.+)$/,
+    );
+    if (request.method === "GET" && resourceMatch) {
+      const clientId = url.searchParams.get("clientId");
+      const policy = policyForDiscovery(resolvedConfig, clientId);
+      let resourcePath;
+      try {
+        resourcePath = decodeURIComponent(resourceMatch[2]);
+      } catch {
+        throw new AgentError(400, "SKILL_RESOURCE_PATH_INVALID", "Skill resource path is invalid.");
+      }
+      const resource = await skillRegistry.loadResource(
+        resourceMatch[1],
+        resourcePath,
+        policy.allowedSkillIds,
+      );
+      return sendJson(response, 200, {
+        apiVersion: resolvedConfig.apiVersion,
+        skillId: resourceMatch[1],
+        resource,
+      });
+    }
     if (request.method === "GET" && url.pathname === `${API_PREFIX}/tools`) {
       const clientId = url.searchParams.get("clientId");
       const policy = policyForDiscovery(resolvedConfig, clientId);
@@ -132,7 +163,7 @@ export async function createAgentServer({
       rejectUnknownKeys(body, new Set(["requestId", "clientId", "sessionId", "text"]));
       if (!isUuid(body.requestId)) throw new AgentError(400, "REQUEST_ID_INVALID", "requestId must be a UUID.");
       validateClientSession(body.clientId, body.sessionId, resolvedConfig);
-      if (body.clientId !== "react") {
+      if (body.clientId !== "react" && body.clientId !== "wpf") {
         throw new AgentError(403, "EMOTION_FORBIDDEN", "Emotion classification is not enabled for this client.");
       }
       if (typeof body.text !== "string" || body.text.length > 20_000) {
@@ -206,12 +237,35 @@ export async function createAgentServer({
         }
       }
       const policy = resolvedConfig.clientPolicies[body.clientId];
-      const result = await toolRegistry.invoke(toolMatch[1], {
+      const startedAt = Date.now();
+      let result;
+      try {
+        result = await toolRegistry.invoke(toolMatch[1], {
+          clientId: body.clientId,
+          arguments: body.arguments,
+          confirmed: body.authorization?.confirmed === true,
+          allowedIds: policy.allowedToolIds,
+        });
+      } catch (error) {
+        console.info(JSON.stringify({
+          event: "agent-tool-call",
+          requestId: body.requestId,
+          clientId: body.clientId,
+          toolId: toolMatch[1],
+          status: "failed",
+          code: error.code ?? "TOOL_FAILED",
+          durationMs: Date.now() - startedAt,
+        }));
+        throw error;
+      }
+      console.info(JSON.stringify({
+        event: "agent-tool-call",
+        requestId: body.requestId,
         clientId: body.clientId,
-        arguments: body.arguments,
-        confirmed: body.authorization?.confirmed === true,
-        allowedIds: policy.allowedToolIds,
-      });
+        toolId: toolMatch[1],
+        status: "completed",
+        durationMs: Date.now() - startedAt,
+      }));
       return sendJson(response, 200, {
         apiVersion: resolvedConfig.apiVersion,
         requestId: body.requestId,
@@ -283,6 +337,13 @@ export async function createAgentServer({
           });
           const result = validateChatResponse(await agentCore.chat(validated, {
             signal: controller.signal,
+            onSkillTrace: (trace) => {
+              logSkillTrace(validated, trace);
+              writeEvent(response, "skills", {
+                requestId: validated.requestId,
+                ...trace,
+              });
+            },
             onDelta: (text) => writeEvent(response, "delta", {
               requestId: validated.requestId,
               text,
@@ -307,7 +368,10 @@ export async function createAgentServer({
         }
 
         const result = validateChatResponse(
-          await agentCore.chat(validated, { signal: controller.signal }),
+          await agentCore.chat(validated, {
+            signal: controller.signal,
+            onSkillTrace: (trace) => logSkillTrace(validated, trace),
+          }),
         );
         return sendJson(response, 200, result);
       } catch (error) {
@@ -364,6 +428,22 @@ export async function createAgentServer({
       });
     },
   };
+}
+
+function logSkillTrace(request, trace) {
+  console.info(JSON.stringify({
+    event: "agent-skill-trace",
+    requestId: request.requestId,
+    clientId: request.clientId,
+    availableSkillIds: trace.available.map(({ id }) => id),
+    activationMode: trace.activationMode,
+    selectedSkills: trace.selected,
+    loadedInstructions: trace.loadedInstructions,
+    skillMdLoaded: trace.skillMdLoaded,
+    loadedResources: trace.loadedResources,
+    instructionsIncludedInRequest: trace.instructionsIncludedInRequest,
+    warnings: trace.warnings ?? [],
+  }));
 }
 
 export function writeEvent(response, eventName, payload) {

@@ -64,9 +64,11 @@ repository. Desktop speech remains WPF-owned; Discord voice uses OmniVoice.
 - `LUMI_REPOSITORY_ROOT` may identify the repository root for WPF speech path
   discovery when the app is launched outside the source tree.
 
-The WPF personality remains separate from the React personality. `LumiPersonality.ts`
-is avatar behavior, not an AI prompt. Conversation and memory JSON remain at
-their canonical root `data/` paths.
+The WPF personality remains separate from the React personality.
+`LumiPersonality.ts` is avatar behavior, not an AI prompt. WPF conversation
+history, including per-chat mood and context, is managed through the existing
+targeted storage API; the desktop app does not access the conversation or memory
+JSON files directly.
 
 ## Build and test
 

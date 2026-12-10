@@ -342,6 +342,16 @@ export default function PetStageHost() {
         setStatus(`Lumi · ${String(data.behavior)}`);
       }
 
+      if (data.type === "emotion" && isLumiEmotion(data.emotion)) {
+        const emotion = data.emotion.toLowerCase();
+        window.dispatchEvent(
+          new CustomEvent("Lumi:set-expression", { detail: emotion }),
+        );
+        window.dispatchEvent(
+          new CustomEvent("Lumi:emotion", { detail: emotion }),
+        );
+      }
+
       if (
         data.type === "play-motion" &&
         typeof data.motionId === "string"

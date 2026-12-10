@@ -23,6 +23,9 @@ using Brushes = System.Windows.Media.Brushes;
 using Color = System.Windows.Media.Color;
 using ColorConverter = System.Windows.Media.ColorConverter;
 using HorizontalAlignment = System.Windows.HorizontalAlignment;
+using Button = System.Windows.Controls.Button;
+using Orientation = System.Windows.Controls.Orientation;
+using TextBox = System.Windows.Controls.TextBox;
 
 namespace Fufuu.Wpf;
 
@@ -43,10 +46,12 @@ public partial class MainWindow : Window
         "http://127.0.0.1:4317/api/memories";
 
     private const string SavedConversationId = "sakura-main";
+    private const string DefaultMood = "neutral";
+    private static readonly HashSet<string> SupportedMoods = new(
+        ["neutral", "happy", "pout", "shy", "smug", "surprised", "sparkle"],
+        StringComparer.Ordinal);
 
     private const int RecentMessagesForAgent = 30;
-    private static readonly string AgentSessionId =
-        Guid.NewGuid().ToString("D");
 
     private static readonly TimeSpan VisionMinimumDelay =
         TimeSpan.FromSeconds(8);
@@ -58,17 +63,23 @@ public partial class MainWindow : Window
         TimeSpan.FromSeconds(15);
 
     private readonly List<ChatMessage> _messages = new();
+    private readonly List<ConversationInfo> _conversations = new();
+    private readonly Dictionary<string, string> _agentSessionIds =
+        new(StringComparer.Ordinal);
     private readonly AgentApiClient _agentApi = new();
     private readonly OmniVoiceService _voice = new();
     private DesktopPetWindow? _desktopPetWindow;
 
     private List<string> _savedMemories = new();
 
-    private JsonObject? _conversationStore;
-    private JsonObject? _activeConversation;
-    private string? _activeConversationId = SavedConversationId;
+    private ConversationInfo? _activeConversation;
+    private string? _activeConversationId;
+    private string _activeMood = DefaultMood;
 
     private bool _isSending;
+    private bool _conversationActionBusy;
+    private long _conversationGeneration;
+    private string? _activeChatPreferenceWarning;
     private bool _historyLoaded;
     private bool _historyLoadFailed;
     private bool _voiceEnabled;
@@ -303,24 +314,22 @@ public partial class MainWindow : Window
     }
 
     // ------------------------------------------------------------
-    // Saved conversation loading and safe saving
+    // Persistent conversations
     // ------------------------------------------------------------
 
     private async Task LoadConversationAsync()
     {
         _historyLoaded = false;
         _historyLoadFailed = false;
-        _conversationStore = null;
         _activeConversation = null;
 
         try
         {
             using var response = await Http.GetAsync(StorageEndpoint);
-            response.EnsureSuccessStatusCode();
+            await EnsureStorageSuccessAsync(response);
 
-            var json = await response.Content.ReadAsStringAsync();
-
-            if (JsonNode.Parse(json) is not JsonObject store ||
+            if (JsonNode.Parse(await response.Content.ReadAsStringAsync())
+                    is not JsonObject store ||
                 store["version"]?.GetValue<int>() != 1 ||
                 store["conversations"] is not JsonArray conversations)
             {
@@ -328,160 +337,715 @@ public partial class MainWindow : Window
                     "The conversation store has an unexpected format.");
             }
 
-            var conversation = conversations
-                .OfType<JsonObject>()
-                .FirstOrDefault(c =>
-                    string.Equals(
-                        c["id"]?.GetValue<string>(),
-                        SavedConversationId,
-                        StringComparison.Ordinal));
-
-            if (conversation is null ||
-                conversation["messages"] is not JsonArray savedMessages)
+            _conversations.Clear();
+            _conversationsById.Clear();
+            foreach (var conversation in conversations.OfType<JsonObject>())
             {
-                throw new InvalidOperationException(
-                    $"Couldn't find conversation '{SavedConversationId}'.");
+                var parsed = ParseConversation(conversation);
+                _conversations.Add(parsed);
+                _conversationsById[parsed.Id] = parsed;
             }
 
-            _conversationStore = store;
-            _activeConversation = conversation;
-            _activeConversationId = SavedConversationId;
-
-            _messages.Clear();
-
-            MessagesPanel.Children.Clear();
-
-            foreach (var item in savedMessages.OfType<JsonObject>())
+            string? lastActiveId = null;
+            try
             {
-                var role = item["role"]?.GetValue<string>();
-                var content = item["content"]?.GetValue<string>();
-
-                if (string.IsNullOrWhiteSpace(role) ||
-                    content is null)
-                {
-                    continue;
-                }
-
-                _messages.Add(new ChatMessage(role, content));
-
-                if (role == "user")
-                {
-                    AddMessageBubble(
-                        "You",
-                        content,
-                        isUser: true);
-                }
-                else if (role == "assistant")
-                {
-                    AddMessageBubble(
-                        "Lumi",
-                        content,
-                        isUser: false);
-                }
+                lastActiveId = await ReadLastActiveConversationIdAsync();
             }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"Lumi active-chat preference load failed: {ex}");
+                _activeChatPreferenceWarning =
+                    "Last active chat preference unavailable; restoring a saved chat.";
+            }
+
+            var selected = _conversations.FirstOrDefault(c =>
+                string.Equals(c.Id, lastActiveId, StringComparison.Ordinal))
+                ?? _conversations.FirstOrDefault(c =>
+                    string.Equals(c.Id, SavedConversationId, StringComparison.Ordinal))
+                ?? _conversations
+                    .OrderByDescending(c => c.UpdatedAt, StringComparer.Ordinal)
+                    .FirstOrDefault();
+
+            if (selected is null)
+                selected = await CreateConversationAsync();
+            else
+                selected = await GetConversationAsync(selected.Id);
+
+            await ActivateConversationAsync(selected);
 
             _historyLoaded = true;
+            _historyLoadFailed = false;
+            RefreshConversationList();
 
-            FooterStatus.Text =
-                $"Loaded saved history - {savedMessages.Count} messages - " +
-                $"{_savedMemories.Count} memories";
+            SetFooterStatus(
+                $"Loaded {selected.Messages.Count} messages in \"{selected.Title}\" - " +
+                $"{_savedMemories.Count} memories");
         }
         catch (Exception ex)
         {
             _historyLoadFailed = true;
+            _historyLoaded = false;
             _activeConversation = null;
-            _conversationStore = null;
+            _activeConversationId = null;
 
             FooterStatus.Text =
                 "History wasn't loaded. Saved history is protected.";
 
             MessageBox.Show(
-                "Lumi couldn't load the existing conversation. Saving " +
-                "to it has been disabled for this session.\n\n" +
+                "Lumi couldn't load the saved conversations. Saving " +
+                "has been disabled for this session.\n\n" +
                 ex.Message,
                 "Conversation History");
         }
     }
 
-    private async Task SaveMessageAsync(
-        string role,
-        string content)
+    private async Task<ConversationInfo> CreateConversationAsync()
     {
-        // Temporary New Chat sessions never modify saved history.
-        if (_activeConversationId is null)
-            return;
-
-        if (!_historyLoaded ||
-            _historyLoadFailed ||
-            _conversationStore is null ||
-            _activeConversation is null ||
-            _activeConversation["messages"] is not JsonArray activeMessages)
+        var now = DateTimeOffset.UtcNow.ToString("O");
+        var body = new JsonObject
         {
-            throw new InvalidOperationException(
-                "Saved history isn't loaded. No changes were saved.");
-        }
-
-        // Re-read the current file before writing to detect external changes.
-        using var getResponse = await Http.GetAsync(StorageEndpoint);
-        getResponse.EnsureSuccessStatusCode();
-
-        var latestJson =
-            await getResponse.Content.ReadAsStringAsync();
-
-        if (JsonNode.Parse(latestJson) is not JsonObject latestStore ||
-            latestStore["version"]?.GetValue<int>() != 1 ||
-            latestStore["conversations"] is not JsonArray latestConversations)
-        {
-            throw new InvalidOperationException(
-                "The latest conversation store has an unexpected format.");
-        }
-
-        var latestConversation = latestConversations
-            .OfType<JsonObject>()
-            .FirstOrDefault(c =>
-                string.Equals(
-                    c["id"]?.GetValue<string>(),
-                    _activeConversationId,
-                    StringComparison.Ordinal));
-
-        if (latestConversation?["messages"] is not JsonArray latestMessages)
-        {
-            throw new InvalidOperationException(
-                "The saved conversation is missing. No changes were saved.");
-        }
-
-        if (latestMessages.ToJsonString() !=
-            activeMessages.ToJsonString())
-        {
-            throw new InvalidOperationException(
-                "Saved history changed in another app. This save was " +
-                "cancelled to reduce the risk of overwriting newer messages.");
-        }
-
-        latestMessages.Add(new JsonObject
-        {
-            ["role"] = role,
-            ["content"] = content
-        });
-
-        latestConversation["updatedAt"] =
-            DateTime.UtcNow.ToString("O");
-
-        using var putRequest = new HttpRequestMessage(
-            HttpMethod.Put,
-            StorageEndpoint)
+            ["id"] = Guid.NewGuid().ToString("D"),
+            ["title"] = "New chat",
+            ["messages"] = new JsonArray(),
+            ["createdAt"] = now,
+            ["updatedAt"] = now,
+            ["mood"] = DefaultMood
+        };
+        using var request = new HttpRequestMessage(HttpMethod.Post, StorageEndpoint)
         {
             Content = new StringContent(
-                latestStore.ToJsonString(),
+                body.ToJsonString(),
                 Encoding.UTF8,
                 "application/json")
         };
+        using var response = await Http.SendAsync(request);
+        await EnsureStorageSuccessAsync(response);
+        var created = ParseConversationResponse(
+            await response.Content.ReadAsStringAsync());
+        AddOrUpdateConversation(created);
+        return created;
+    }
 
-        using var putResponse = await Http.SendAsync(putRequest);
-        putResponse.EnsureSuccessStatusCode();
+    private async Task<ConversationInfo> GetConversationAsync(string id)
+    {
+        var endpoint = $"{StorageEndpoint}/{Uri.EscapeDataString(id)}";
+        using var response = await Http.GetAsync(endpoint);
+        await EnsureStorageSuccessAsync(response);
+        var conversation = ParseConversationResponse(
+            await response.Content.ReadAsStringAsync());
+        AddOrUpdateConversation(conversation);
+        return conversation;
+    }
 
-        _conversationStore = latestStore;
-        _activeConversation = latestConversation;
+    private async Task<ConversationInfo> SaveConversationAsync(
+        string id,
+        IReadOnlyList<ChatMessage> messages,
+        string mood)
+    {
+        if (!_historyLoaded || _historyLoadFailed ||
+            !_conversationsById.TryGetValue(id, out var conversation))
+        {
+            throw new InvalidOperationException(
+                "The selected conversation is unavailable. No changes were saved.");
+        }
+
+        if (!SupportedMoods.Contains(mood))
+            throw new ArgumentOutOfRangeException(nameof(mood));
+
+        var endpoint = $"{StorageEndpoint}/{Uri.EscapeDataString(id)}";
+        var messageArray = new JsonArray();
+        foreach (var message in messages.Where(m =>
+                     m.Role is "user" or "assistant"))
+        {
+            messageArray.Add(new JsonObject
+            {
+                ["role"] = message.Role,
+                ["content"] = message.Content
+            });
+        }
+
+        var body = new JsonObject
+        {
+            ["expectedRevision"] = conversation.Revision,
+            ["messages"] = messageArray,
+            ["mood"] = mood
+        };
+        using var request = new HttpRequestMessage(HttpMethod.Put, endpoint)
+        {
+            Content = new StringContent(
+                body.ToJsonString(),
+                Encoding.UTF8,
+                "application/json")
+        };
+        using var response = await Http.SendAsync(request);
+        await EnsureStorageSuccessAsync(response);
+        var saved = ParseConversationResponse(
+            await response.Content.ReadAsStringAsync());
+        AddOrUpdateConversation(saved);
+        return saved;
+    }
+
+    private static ConversationInfo ParseConversationResponse(string json)
+    {
+        if (JsonNode.Parse(json) is not JsonObject response ||
+            response["conversation"] is not JsonObject conversation)
+        {
+            throw new InvalidOperationException(
+                "Storage returned an invalid conversation response.");
+        }
+        return ParseConversation(conversation);
+    }
+
+    private static async Task EnsureStorageSuccessAsync(
+        HttpResponseMessage response)
+    {
+        if (response.IsSuccessStatusCode)
+            return;
+
+        var body = await response.Content.ReadAsStringAsync();
+        string? message = null;
+        try
+        {
+            if (JsonNode.Parse(body) is JsonObject errorBody)
+                message = ReadOptionalString(errorBody, "error");
+        }
+        catch (JsonException)
+        {
+        }
+
+        throw new HttpRequestException(
+            message ??
+            $"Storage server returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}).",
+            null,
+            response.StatusCode);
+    }
+
+    private static ConversationInfo ParseConversation(JsonObject value)
+    {
+        var id = value["id"]?.GetValue<string>();
+        if (string.IsNullOrWhiteSpace(id))
+            throw new InvalidOperationException(
+                "Storage returned a conversation without an ID.");
+
+        var messages = new List<ChatMessage>();
+        if (value["messages"] is JsonArray savedMessages)
+        {
+            foreach (var item in savedMessages.OfType<JsonObject>())
+            {
+                var role = ReadOptionalString(item, "role");
+                var content = ReadOptionalString(item, "content");
+                if (role is "user" or "assistant" && content is not null)
+                    messages.Add(new ChatMessage(role, content));
+            }
+        }
+
+        var mood = ReadOptionalString(value, "mood") ?? DefaultMood;
+        if (!SupportedMoods.Contains(mood))
+            mood = DefaultMood;
+
+        return new ConversationInfo
+        {
+            Id = id,
+            Title = ReadOptionalString(value, "title") ?? "Lumi",
+            Messages = messages,
+            Mood = mood,
+            Revision = value["revision"]?.GetValue<int>() ?? 0,
+            CreatedAt = ReadOptionalString(value, "createdAt") ?? "",
+            UpdatedAt = ReadOptionalString(value, "updatedAt") ?? "",
+            Summary = ReadOptionalString(value, "summary"),
+            Instructions = ReadOptionalString(value, "instructions")
+        };
+    }
+
+    private static string? ReadOptionalString(JsonObject value, string name) =>
+        value[name] is JsonValue jsonValue &&
+        jsonValue.TryGetValue<string>(out var result)
+            ? result
+            : null;
+
+    private readonly Dictionary<string, ConversationInfo> _conversationsById =
+        new(StringComparer.Ordinal);
+
+    private void AddOrUpdateConversation(ConversationInfo conversation)
+    {
+        _conversationsById[conversation.Id] = conversation;
+        if (_activeConversationId == conversation.Id)
+            _activeConversation = conversation;
+        var index = _conversations.FindIndex(item => item.Id == conversation.Id);
+        if (index < 0)
+            _conversations.Insert(0, conversation);
+        else
+            _conversations[index] = conversation;
+        RefreshConversationList();
+    }
+
+    private async Task ActivateConversationAsync(ConversationInfo conversation)
+    {
+        Interlocked.Increment(ref _conversationGeneration);
+        Interlocked.Increment(ref _voiceRequestId);
+        _voice.Stop();
+        _activeConversation = conversation;
+        _activeConversationId = conversation.Id;
+        _activeMood = conversation.Mood;
+        _messages.Clear();
+        _messages.AddRange(conversation.Messages);
+        _pendingScreenshotBase64 = null;
+
+        MessagesPanel.Children.Clear();
+        if (_messages.Count == 0)
+        {
+            AddMessageBubble(
+                "Lumi",
+                "Oh? You're here. What is it?",
+                isUser: false);
+        }
+        else
+        {
+            foreach (var message in _messages)
+            {
+                AddMessageBubble(
+                    message.Role == "user" ? "You" : "Lumi",
+                    message.Content,
+                    isUser: message.Role == "user");
+            }
+        }
+
+        UpdateActiveConversationUi();
+        SetAvatarMood(_activeMood);
+        try
+        {
+            await PersistLastActiveConversationIdAsync(conversation.Id);
+            _activeChatPreferenceWarning = null;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine(
+                $"Lumi active-chat preference save failed: {ex}");
+            _activeChatPreferenceWarning =
+                "Startup preference couldn't be saved: " + ex.Message;
+        }
+        GetOrCreateAgentSessionId(conversation.Id);
+        _historyLoaded = true;
+        _historyLoadFailed = false;
+        MessageInput.Focus();
+    }
+
+    private string GetOrCreateAgentSessionId(string conversationId)
+    {
+        if (_agentSessionIds.TryGetValue(conversationId, out var existing))
+            return existing;
+
+        var sessionId = Guid.NewGuid().ToString("D");
+        _agentSessionIds.Add(conversationId, sessionId);
+        return sessionId;
+    }
+
+    private static string ActiveConversationPreferencePath =>
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Lumi",
+            "desktop-chat-state.json");
+
+    private static async Task<string?> ReadLastActiveConversationIdAsync()
+    {
+        var path = ActiveConversationPreferencePath;
+        if (!File.Exists(path))
+            return null;
+
+        var json = await File.ReadAllTextAsync(path);
+        if (JsonNode.Parse(json) is not JsonObject state)
+            throw new InvalidOperationException(
+                "The active-chat preference has an invalid format.");
+        return ReadOptionalString(state, "activeConversationId");
+    }
+
+    private static async Task PersistLastActiveConversationIdAsync(string id)
+    {
+        var path = ActiveConversationPreferencePath;
+        var directory = Path.GetDirectoryName(path)
+            ?? throw new InvalidOperationException(
+                "The active-chat preference directory is unavailable.");
+        Directory.CreateDirectory(directory);
+        var temporaryPath = path + ".tmp";
+        await File.WriteAllTextAsync(
+            temporaryPath,
+            new JsonObject { ["activeConversationId"] = id }.ToJsonString());
+        File.Move(temporaryPath, path, overwrite: true);
+    }
+
+    private void RefreshConversationList()
+    {
+        if (ConversationsPanel is null)
+            return;
+
+        ConversationsPanel.Children.Clear();
+        foreach (var conversation in _conversations
+                     .OrderByDescending(item => item.UpdatedAt, StringComparer.Ordinal))
+        {
+            var selected = conversation.Id == _activeConversationId;
+            var item = new Border
+            {
+                Background = new SolidColorBrush(Color.FromRgb(
+                    selected ? (byte)57 : (byte)36,
+                    selected ? (byte)43 : (byte)29,
+                    selected ? (byte)70 : (byte)48)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(
+                    selected ? (byte)115 : (byte)61,
+                    selected ? (byte)81 : (byte)47,
+                    selected ? (byte)143 : (byte)76)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(7),
+                Margin = new Thickness(0, 0, 0, 7)
+            };
+            var stack = new StackPanel();
+            var select = new Button
+            {
+                Content = conversation.Title,
+                Tag = conversation.Id,
+                Style = (Style)FindResource("PillButton"),
+                HorizontalContentAlignment = HorizontalAlignment.Left,
+                Padding = new Thickness(6, 5, 6, 5),
+                IsEnabled = !_conversationActionBusy,
+                ToolTip = conversation.Title
+            };
+            select.Click += async (_, _) =>
+                await SwitchConversationAsync(conversation.Id);
+            stack.Children.Add(select);
+            stack.Children.Add(new TextBlock
+            {
+                Text = $"{conversation.Mood} · {conversation.Messages.Count} messages",
+                Foreground = new SolidColorBrush(
+                    (Color)ColorConverter.ConvertFromString("#AA9BB8")),
+                FontSize = 9,
+                Margin = new Thickness(6, 1, 0, 3)
+            });
+
+            var actions = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right
+            };
+            var rename = new Button
+            {
+                Content = "Rename",
+                Tag = conversation.Id,
+                Style = (Style)FindResource("PillButton"),
+                Padding = new Thickness(6, 3, 6, 3),
+                FontSize = 9,
+                IsEnabled = !_conversationActionBusy && !_isSending
+            };
+            rename.Click += async (_, _) =>
+                await RenameConversationAsync(conversation.Id);
+            var delete = new Button
+            {
+                Content = "Delete",
+                Tag = conversation.Id,
+                Style = (Style)FindResource("PillButton"),
+                Padding = new Thickness(6, 3, 6, 3),
+                FontSize = 9,
+                Margin = new Thickness(4, 0, 0, 0),
+                IsEnabled = !_conversationActionBusy && !_isSending
+            };
+            delete.Click += async (_, _) =>
+                await DeleteConversationAsync(conversation.Id);
+            actions.Children.Add(rename);
+            actions.Children.Add(delete);
+            stack.Children.Add(actions);
+            item.Child = stack;
+            ConversationsPanel.Children.Add(item);
+        }
+
+        NewChatButton.IsEnabled =
+            _historyLoaded && !_historyLoadFailed && !_conversationActionBusy;
+        SendButton.IsEnabled =
+            _historyLoaded && !_historyLoadFailed &&
+            !_conversationActionBusy && !_isSending;
+        ClearConversationButton.IsEnabled =
+            _activeConversationId is not null &&
+            !_conversationActionBusy &&
+            !_isSending;
+    }
+
+    private void UpdateActiveConversationUi()
+    {
+        ActiveConversationTitle.Text =
+            _activeConversation?.Title ?? "No conversation selected";
+        ActiveMoodText.Text = $"Mood · {_activeMood}";
+        RefreshConversationList();
+    }
+
+    private void SetFooterStatus(string message)
+    {
+        FooterStatus.Text = _activeChatPreferenceWarning is null
+            ? message
+            : $"{message} ({_activeChatPreferenceWarning})";
+    }
+
+    private void SetAvatarMood(string mood)
+    {
+        if (!SupportedMoods.Contains(mood))
+            mood = DefaultMood;
+
+        _activeMood = mood;
+        if (_activeConversation is not null)
+            _activeConversation.Mood = mood;
+        ActiveMoodText.Text = $"Mood · {mood}";
+        DesktopPetWindow.Instance?.SetEmotion(mood);
+    }
+
+    private bool IsCurrentConversation(string id, long generation) =>
+        string.Equals(id, _activeConversationId, StringComparison.Ordinal) &&
+        generation == Interlocked.Read(ref _conversationGeneration);
+
+    private async Task SwitchConversationAsync(string id)
+    {
+        if (_conversationActionBusy ||
+            string.Equals(id, _activeConversationId, StringComparison.Ordinal))
+            return;
+
+        _conversationActionBusy = true;
+        RefreshConversationList();
+        try
+        {
+            _chatCancellation?.Cancel();
+            var selected = await GetConversationAsync(id);
+            await ActivateConversationAsync(selected);
+            SetFooterStatus($"Opened \"{selected.Title}\".");
+        }
+        catch (Exception ex)
+        {
+            FooterStatus.Text = "Couldn't switch chats: " + ex.Message;
+        }
+        finally
+        {
+            _conversationActionBusy = false;
+            RefreshConversationList();
+        }
+    }
+
+    private async Task StartNewConversationAsync()
+    {
+        if (_conversationActionBusy || !_historyLoaded || _historyLoadFailed)
+            return;
+
+        _conversationActionBusy = true;
+        RefreshConversationList();
+        try
+        {
+            _chatCancellation?.Cancel();
+            var created = await CreateConversationAsync();
+            await ActivateConversationAsync(created);
+            SetFooterStatus("New saved chat created.");
+        }
+        catch (Exception ex)
+        {
+            FooterStatus.Text = "Couldn't create a new chat: " + ex.Message;
+        }
+        finally
+        {
+            _conversationActionBusy = false;
+            RefreshConversationList();
+        }
+    }
+
+    private async Task RenameConversationAsync(string id)
+    {
+        if (_conversationActionBusy || _isSending ||
+            !_conversationsById.TryGetValue(id, out var conversation))
+            return;
+
+        var title = PromptForConversationTitle(conversation.Title);
+        if (string.IsNullOrWhiteSpace(title) ||
+            string.Equals(title.Trim(), conversation.Title, StringComparison.Ordinal))
+            return;
+
+        _conversationActionBusy = true;
+        RefreshConversationList();
+        try
+        {
+            var endpoint = $"{StorageEndpoint}/{Uri.EscapeDataString(id)}";
+            var body = new JsonObject
+            {
+                ["expectedRevision"] = conversation.Revision,
+                ["title"] = title.Trim()
+            };
+            using var request = new HttpRequestMessage(HttpMethod.Patch, endpoint)
+            {
+                Content = new StringContent(
+                    body.ToJsonString(),
+                    Encoding.UTF8,
+                    "application/json")
+            };
+            using var response = await Http.SendAsync(request);
+            await EnsureStorageSuccessAsync(response);
+            var renamed = ParseConversationResponse(
+                await response.Content.ReadAsStringAsync());
+            AddOrUpdateConversation(renamed);
+            if (_activeConversationId == id)
+                _activeConversation = renamed;
+            FooterStatus.Text = "Chat renamed.";
+        }
+        catch (Exception ex)
+        {
+            FooterStatus.Text = "Couldn't rename this chat: " + ex.Message;
+        }
+        finally
+        {
+            _conversationActionBusy = false;
+            UpdateActiveConversationUi();
+        }
+    }
+
+    private async Task ClearConversationAsync()
+    {
+        if (_conversationActionBusy || _isSending ||
+            _activeConversation is null)
+            return;
+        if (MessageBox.Show(
+                this,
+                $"Clear only \"{_activeConversation.Title}\" and its conversation context?",
+                "Clear Chat",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            return;
+
+        _conversationActionBusy = true;
+        RefreshConversationList();
+        try
+        {
+            var id = _activeConversation.Id;
+            var endpoint = $"{StorageEndpoint}/{Uri.EscapeDataString(id)}/clear";
+            var body = new JsonObject
+            {
+                ["expectedRevision"] = _activeConversation.Revision
+            };
+            using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+            {
+                Content = new StringContent(
+                    body.ToJsonString(),
+                    Encoding.UTF8,
+                    "application/json")
+            };
+            using var response = await Http.SendAsync(request);
+            await EnsureStorageSuccessAsync(response);
+            var cleared = ParseConversationResponse(
+                await response.Content.ReadAsStringAsync());
+            AddOrUpdateConversation(cleared);
+            await ActivateConversationAsync(cleared);
+            SetFooterStatus("Selected chat cleared.");
+        }
+        catch (Exception ex)
+        {
+            FooterStatus.Text = "Couldn't clear this chat: " + ex.Message;
+        }
+        finally
+        {
+            _conversationActionBusy = false;
+            RefreshConversationList();
+        }
+    }
+
+    private async Task DeleteConversationAsync(string id)
+    {
+        if (_conversationActionBusy || _isSending ||
+            !_conversationsById.TryGetValue(id, out var conversation))
+            return;
+        if (MessageBox.Show(
+                this,
+                $"Delete \"{conversation.Title}\" and its messages? This cannot be undone.",
+                "Delete Chat",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            return;
+
+        _conversationActionBusy = true;
+        RefreshConversationList();
+        try
+        {
+            var endpoint = $"{StorageEndpoint}/{Uri.EscapeDataString(id)}";
+            var body = new JsonObject
+            {
+                ["expectedRevision"] = conversation.Revision
+            };
+            using var request = new HttpRequestMessage(HttpMethod.Delete, endpoint)
+            {
+                Content = new StringContent(
+                    body.ToJsonString(),
+                    Encoding.UTF8,
+                    "application/json")
+            };
+            using var response = await Http.SendAsync(request);
+            await EnsureStorageSuccessAsync(response);
+
+            _conversations.RemoveAll(item => item.Id == id);
+            _conversationsById.Remove(id);
+            _agentSessionIds.Remove(id);
+            if (_activeConversationId == id)
+            {
+                _activeConversationId = null;
+                _activeConversation = null;
+                var next = _conversations
+                    .OrderByDescending(item => item.UpdatedAt, StringComparer.Ordinal)
+                    .FirstOrDefault();
+                if (next is null)
+                    next = await CreateConversationAsync();
+                else
+                    next = await GetConversationAsync(next.Id);
+                await ActivateConversationAsync(next);
+            }
+            RefreshConversationList();
+            SetFooterStatus("Chat deleted.");
+        }
+        catch (Exception ex)
+        {
+            FooterStatus.Text = "Couldn't delete this chat: " + ex.Message;
+        }
+        finally
+        {
+            _conversationActionBusy = false;
+            RefreshConversationList();
+        }
+    }
+
+    private string? PromptForConversationTitle(string currentTitle)
+    {
+        var dialog = new Window
+        {
+            Title = "Rename Chat",
+            Owner = this,
+            Width = 360,
+            Height = 150,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            WindowStyle = WindowStyle.ToolWindow,
+            Background = new SolidColorBrush(Color.FromRgb(23, 18, 32))
+        };
+        var panel = new StackPanel { Margin = new Thickness(16) };
+        var input = new TextBox
+        {
+            Text = currentTitle,
+            MaxLength = 120,
+            Margin = new Thickness(0, 0, 0, 12)
+        };
+        var save = new Button
+        {
+            Content = "Save",
+            Style = (Style)FindResource("PillButton"),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            IsDefault = true
+        };
+        save.Click += (_, _) => dialog.DialogResult = true;
+        panel.Children.Add(input);
+        panel.Children.Add(save);
+        dialog.Content = panel;
+        dialog.Loaded += (_, _) =>
+        {
+            input.Focus();
+            input.SelectAll();
+        };
+        return dialog.ShowDialog() == true ? input.Text : null;
     }
 
     // ------------------------------------------------------------
@@ -759,12 +1323,25 @@ public partial class MainWindow : Window
                 // was being captured.
                 if (_isSending || _isClosed)
                     continue;
+                var requestConversationId = _activeConversationId;
+                if (requestConversationId is null ||
+                    !_conversationsById.TryGetValue(
+                        requestConversationId,
+                        out var requestConversation))
+                    continue;
+                var requestGeneration =
+                    Interlocked.Read(ref _conversationGeneration);
+                var requestSessionId =
+                    GetOrCreateAgentSessionId(requestConversationId);
 
                 string? remark;
 
                 try
                 {
                     remark = await GetVisionRemarkAsync(
+                        requestConversationId,
+                        requestConversation,
+                        requestSessionId,
                         screenshot,
                         cancellationToken);
                 }
@@ -781,6 +1358,10 @@ public partial class MainWindow : Window
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
+                if (!IsCurrentConversation(
+                        requestConversationId,
+                        requestGeneration))
+                    continue;
 
                 if (string.IsNullOrWhiteSpace(remark) ||
                     IsNoComment(remark))
@@ -808,12 +1389,15 @@ public partial class MainWindow : Window
                 }
 
                 // All UI updates and persistence happen on the WPF UI thread.
-                await Dispatcher.InvokeAsync(async () =>
+                var updateOperation = Dispatcher.InvokeAsync(async () =>
                 {
                     if (cancellationToken.IsCancellationRequested ||
                         _isClosed ||
                         !_visionModeEnabled() ||
-                        _isSending)
+                        _isSending ||
+                        !IsCurrentConversation(
+                            requestConversationId,
+                            requestGeneration))
                     {
                         return;
                     }
@@ -821,29 +1405,74 @@ public partial class MainWindow : Window
                     _lastVisionRemark = remark;
                     _lastVisionRemarkUtc = DateTime.UtcNow;
 
-                    _messages.Add(
-                        new ChatMessage("assistant", remark));
+                    var mood = DefaultMood;
+                    try
+                    {
+                        mood = await _agentApi.ClassifyEmotionAsync(
+                            "wpf",
+                            requestSessionId,
+                            remark,
+                            cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"Lumi vision emotion classification failed: {ex}");
+                    }
+                    if (!SupportedMoods.Contains(mood))
+                        mood = DefaultMood;
+                    if (!IsCurrentConversation(
+                            requestConversationId,
+                            requestGeneration))
+                        return;
+
+                    var updatedMessages = _messages
+                        .Append(new ChatMessage("assistant", remark))
+                        .ToList();
+                    _messages.Clear();
+                    _messages.AddRange(updatedMessages);
                     AddMessageBubble(
                         "Lumi",
                         remark,
                         isUser: false);
+                    SetAvatarMood(mood);
+                    UpdateActiveConversationUi();
 
                     try
                     {
-                        await SaveMessageAsync("assistant", remark);
+                        await SaveConversationAsync(
+                            requestConversationId,
+                            updatedMessages,
+                            mood);
+                        if (!IsCurrentConversation(
+                                requestConversationId,
+                                requestGeneration))
+                            return;
 
                         FooterStatus.Text =
                             "Vision Mode ON - observation added";
                     }
                     catch (Exception ex)
                     {
-                        FooterStatus.Text =
-                            "Vision remark shown, but history save failed: " +
-                            ex.Message;
+                        if (IsCurrentConversation(
+                                requestConversationId,
+                                requestGeneration))
+                        {
+                            FooterStatus.Text =
+                                "Vision remark shown, but history save failed: " +
+                                ex.Message;
+                        }
                     }
 
                     // Show the observation in the floating pet's speech bubble.
-                    DesktopPetWindow.Instance?.SpeakSequence(remark, 5000);
+                    DesktopPetWindow.Instance?.SpeakSequence(
+                        remark,
+                        5000,
+                        mood);
 
                     // Play the observation aloud only when OmniVoice is enabled.
                     if (_voiceEnabled && !_isClosed)
@@ -854,6 +1483,7 @@ public partial class MainWindow : Window
                         _ = SpeakReplyAsync(remark, voiceId);
                     }
                 });
+                await updateOperation.Task.Unwrap();
             }
         }
         catch (OperationCanceledException)
@@ -868,19 +1498,26 @@ public partial class MainWindow : Window
     }
 
     private async Task<string?> GetVisionRemarkAsync(
+        string conversationId,
+        ConversationInfo conversation,
+        string sessionId,
         string screenshotBase64,
         CancellationToken cancellationToken)
     {
         return await _agentApi.ChatAsync(
             "wpf",
             "ambient",
-            _activeConversationId,
-            AgentSessionId,
+            conversationId,
+            sessionId,
             Array.Empty<AgentChatTurn>(),
             "Look at the current desktop and decide whether there is one " +
             "brief, useful, non-sensitive observation worth sharing.",
             screenshotBase64,
-            cancellationToken);
+            cancellationToken,
+            new AgentConversationContext(
+                conversation.Mood,
+                conversation.Summary,
+                conversation.Instructions));
     }
 
     private static TimeSpan GetRandomVisionDelay()
@@ -943,16 +1580,20 @@ public partial class MainWindow : Window
         if (_isSending || text.Length == 0 || _isClosed)
             return;
 
-        if (_activeConversationId is not null &&
-            (!_historyLoaded || _historyLoadFailed))
+        var requestConversationId = _activeConversationId;
+        var requestConversation = _activeConversation;
+        if (requestConversationId is null || requestConversation is null ||
+            !_historyLoaded || _historyLoadFailed)
         {
             MessageBox.Show(
-                "Saved history isn't loaded, so Lumi won't send messages " +
-                "to that conversation. Use New Chat for a temporary session.",
+                "Saved conversations aren't loaded, so Lumi won't send this message.",
                 "History Unavailable");
 
             return;
         }
+        var requestGeneration = Interlocked.Read(ref _conversationGeneration);
+        var requestMood = _activeMood;
+        var sessionId = GetOrCreateAgentSessionId(requestConversationId);
 
         // Consume the screenshot once. It is not stored in ChatMessage
         // or in the saved conversation JSON.
@@ -960,14 +1601,18 @@ public partial class MainWindow : Window
         _pendingScreenshotBase64 = null;
 
         _isSending = true;
-        SendButton.IsEnabled = false;
+        RefreshConversationList();
         MessageInput.Clear();
+        _chatCancellation?.Dispose();
+        var cancellation = new CancellationTokenSource();
+        _chatCancellation = cancellation;
 
         FooterStatus.Text = screenshot is null
             ? "Lumi is thinking"
             : "Lumi is analyzing your screenshot";
 
         _messages.Add(new ChatMessage("user", text));
+        var requestMessages = _messages.ToList();
 
         AddMessageBubble(
             "You",
@@ -978,12 +1623,16 @@ public partial class MainWindow : Window
 
         Border? replyBlock = null;
         var replyText = new StringBuilder();
-        var assistantSaved = false;
 
         try
         {
-            // Only text is persisted. Image data stays local to this request.
-            await SaveMessageAsync("user", text);
+            await SaveConversationAsync(
+                requestConversationId,
+                requestMessages,
+                requestMood);
+            if (!IsCurrentConversation(requestConversationId, requestGeneration))
+                return;
+            cancellation.Token.ThrowIfCancellationRequested();
 
             replyBlock = AddMessageBubble(
                 "Lumi",
@@ -1000,22 +1649,30 @@ public partial class MainWindow : Window
                 .Select(message => new AgentChatTurn(
                     message.Role,
                     message.Content));
-            _chatCancellation = new CancellationTokenSource();
             await _agentApi.StreamChatAsync(
                 "wpf",
                 screenshot is null ? "chat" : "vision",
-                _activeConversationId,
-                AgentSessionId,
+                requestConversationId,
+                sessionId,
                 history,
                 text,
                 screenshot,
                 delta =>
                 {
                     replyText.Append(delta);
-                    if (replyBlock is not null)
+                    if (replyBlock is not null &&
+                        IsCurrentConversation(requestConversationId, requestGeneration))
                         UpdateBubbleText(replyBlock, replyText.ToString());
                 },
-                _chatCancellation.Token);
+                cancellation.Token,
+                new AgentConversationContext(
+                    requestMood,
+                    requestConversation.Summary,
+                    requestConversation.Instructions));
+
+            if (!IsCurrentConversation(requestConversationId, requestGeneration))
+                return;
+            cancellation.Token.ThrowIfCancellationRequested();
 
             var finalReply = replyText.ToString().Trim();
 
@@ -1025,35 +1682,76 @@ public partial class MainWindow : Window
                     "Hmm... I didn't get a reply that time. Try again?";
             }
 
-            await SaveMessageAsync("assistant", finalReply);
-            assistantSaved = true;
+            var replyMood = DefaultMood;
+            try
+            {
+                replyMood = await _agentApi.ClassifyEmotionAsync(
+                    "wpf",
+                    sessionId,
+                    finalReply,
+                    cancellation.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"Lumi emotion classification failed: {ex}");
+            }
+            if (!SupportedMoods.Contains(replyMood))
+                replyMood = DefaultMood;
+            if (!IsCurrentConversation(requestConversationId, requestGeneration))
+                return;
 
+            var completedMessages = requestMessages
+                .Append(new ChatMessage("assistant", finalReply))
+                .ToList();
             _messages.Add(
                 new ChatMessage("assistant", finalReply));
+            SetAvatarMood(replyMood);
+            UpdateActiveConversationUi();
 
             if (replyBlock is not null)
             {
                 UpdateBubbleText(replyBlock, finalReply);
             }
 
-            FooterStatus.Text = _activeConversationId is null
-                ? $"Temporary chat - {_savedMemories.Count} memories loaded"
-                : $"History saved - {_savedMemories.Count} memories loaded";
-
-            // Display Lumi's reply in the floating desktop pet's speech bubble.
-            DesktopPetWindow.Instance?.SpeakSequence(finalReply, 5000);
-
-            // Play audio only when the OmniVoice toggle is enabled.
+            DesktopPetWindow.Instance?.SpeakSequence(
+                finalReply,
+                5000,
+                replyMood);
             if (_voiceEnabled)
             {
                 var voiceId = Interlocked.Increment(
                     ref _voiceRequestId);
-
                 _ = SpeakReplyAsync(finalReply, voiceId);
             }
+
+            await SaveConversationAsync(
+                requestConversationId,
+                completedMessages,
+                replyMood);
+            if (!IsCurrentConversation(requestConversationId, requestGeneration))
+                return;
+
+            FooterStatus.Text =
+                $"History saved - {_savedMemories.Count} memories loaded";
+        }
+        catch (OperationCanceledException) when (
+            cancellation.IsCancellationRequested)
+        {
+            // Expected when switching conversations or closing the window.
         }
         catch (Exception ex)
         {
+            if (!IsCurrentConversation(requestConversationId, requestGeneration))
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"Late Lumi response ignored for {requestConversationId}: {ex.Message}");
+                return;
+            }
             if (replyBlock is not null)
             {
                 var partial = replyText.ToString();
@@ -1068,23 +1766,31 @@ public partial class MainWindow : Window
             FooterStatus.Text =
                 "Request/history save failed: " + ex.Message;
 
-            if (!assistantSaved)
-            {
-                ConnectionStatus.Text = "Request or storage error";
-                ConnectionStatus.Foreground = Brushes.Khaki;
-            }
+            ConnectionStatus.Text = "Request or storage error";
+            ConnectionStatus.Foreground = Brushes.Khaki;
         }
         finally
         {
-            _chatCancellation?.Dispose();
-            _chatCancellation = null;
+            if (ReferenceEquals(_chatCancellation, cancellation))
+            {
+                _chatCancellation = null;
+                cancellation.Dispose();
+            }
             _isSending = false;
 
             if (!_isClosed)
             {
-                SendButton.IsEnabled = true;
-                MessageInput.Focus();
-                MessagesScroll.ScrollToEnd();
+                SendButton.IsEnabled =
+                    _historyLoaded && !_historyLoadFailed &&
+                    !_conversationActionBusy;
+                if (IsCurrentConversation(
+                        requestConversationId,
+                        requestGeneration))
+                {
+                    MessageInput.Focus();
+                    MessagesScroll.ScrollToEnd();
+                }
+                RefreshConversationList();
             }
         }
     }
@@ -1168,31 +1874,18 @@ public partial class MainWindow : Window
     // New chat
     // ------------------------------------------------------------
 
-    private void NewChatButton_Click(
+    private async void NewChatButton_Click(
         object sender,
         RoutedEventArgs e)
     {
-        if (_isSending)
-            return;
+        await StartNewConversationAsync();
+    }
 
-        _activeConversationId = null;
-        _activeConversation = null;
-
-        _pendingScreenshotBase64 = null;
-
-        _messages.Clear();
-
-        MessagesPanel.Children.Clear();
-
-        AddMessageBubble(
-            "Lumi",
-            "Oh? You're here. What is it? ?",
-            isUser: false);
-
-        FooterStatus.Text =
-            $"New temporary chat - {_savedMemories.Count} memories loaded.";
-
-        MessageInput.Focus();
+    private async void ClearChatButton_Click(
+        object sender,
+        RoutedEventArgs e)
+    {
+        await ClearConversationAsync();
     }
 
     // ------------------------------------------------------------
@@ -1206,15 +1899,18 @@ public partial class MainWindow : Window
             _desktopPetWindow = new DesktopPetWindow();
             _desktopPetWindow.Closed += (_, _) => _desktopPetWindow = null;
             _desktopPetWindow.Show();
+            _desktopPetWindow.SetEmotion(_activeMood);
         }
         else if (!_desktopPetWindow.IsVisible)
         {
             _desktopPetWindow.Show();
             _desktopPetWindow.Activate();
+            _desktopPetWindow.SetEmotion(_activeMood);
         }
         else
         {
             _desktopPetWindow.Activate();
+            _desktopPetWindow.SetEmotion(_activeMood);
         }
     }
 
@@ -1286,6 +1982,19 @@ public partial class MainWindow : Window
         _pendingScreenshotBase64 = null;
 
         base.OnClosed(e);
+    }
+
+    private sealed class ConversationInfo
+    {
+        public required string Id { get; init; }
+        public required string Title { get; set; }
+        public required List<ChatMessage> Messages { get; set; }
+        public required string Mood { get; set; }
+        public required int Revision { get; set; }
+        public required string CreatedAt { get; set; }
+        public required string UpdatedAt { get; set; }
+        public string? Summary { get; set; }
+        public string? Instructions { get; set; }
     }
 
     private sealed record ChatMessage(

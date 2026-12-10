@@ -28,6 +28,17 @@ if (!Number.isInteger(PORT) || PORT < 0 || PORT > 65535) {
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_MEMORIES = 200;
 const MAX_MEMORY_LENGTH = 1000;
+const MAX_CONVERSATION_MESSAGES = 10000;
+const MAX_CONVERSATION_TEXT_LENGTH = 100000;
+const CONVERSATION_MOODS = new Set([
+  "neutral",
+  "happy",
+  "pout",
+  "shy",
+  "smug",
+  "surprised",
+  "sparkle",
+]);
 
 const ALLOWED_ORIGINS = new Set([
   "http://localhost:5173",
@@ -114,6 +125,161 @@ function validateConversationStore(body) {
   );
 }
 
+function validateConversationId(id) {
+  return typeof id === "string" && id.length > 0 && id.length <= 128;
+}
+
+function validateConversationMessages(messages) {
+  return (
+    Array.isArray(messages) &&
+    messages.length <= MAX_CONVERSATION_MESSAGES &&
+    messages.every((message) =>
+      message &&
+      typeof message === "object" &&
+      !Array.isArray(message) &&
+      (message.role === "user" || message.role === "assistant") &&
+      typeof message.content === "string" &&
+      message.content.length <= MAX_CONVERSATION_TEXT_LENGTH
+    )
+  );
+}
+
+function validateConversationFields(body, { creating = false } = {}) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const allowedFields = creating ? new Set([
+    "id",
+    "title",
+    "messages",
+    "createdAt",
+    "updatedAt",
+    "mood",
+    "summary",
+    "instructions",
+    "manualSkillId",
+  ]) : new Set([
+    "title",
+    "messages",
+    "mood",
+    "summary",
+    "instructions",
+    "manualSkillId",
+    "expectedRevision",
+  ]);
+  if (Object.keys(body).some((key) => !allowedFields.has(key))) return false;
+  if (
+    creating &&
+    (!validateConversationId(body.id) ||
+      typeof body.title !== "string" ||
+      body.title.trim().length === 0 ||
+      body.title.length > 120 ||
+      !validateConversationMessages(body.messages) ||
+      !CONVERSATION_MOODS.has(body.mood))
+  ) {
+    return false;
+  }
+  for (const field of ["createdAt", "updatedAt"]) {
+    if (
+      body[field] !== undefined &&
+      (typeof body[field] !== "string" ||
+        Number.isNaN(Date.parse(body[field])))
+    ) {
+      return false;
+    }
+  }
+  if (
+    body.title !== undefined &&
+    (typeof body.title !== "string" ||
+      body.title.trim().length === 0 ||
+      body.title.length > 120)
+  ) {
+    return false;
+  }
+  if (
+    body.messages !== undefined &&
+    !validateConversationMessages(body.messages)
+  ) {
+    return false;
+  }
+  if (
+    body.mood !== undefined &&
+    !CONVERSATION_MOODS.has(body.mood)
+  ) {
+    return false;
+  }
+  for (const field of ["summary", "instructions"]) {
+    if (
+      body[field] !== undefined &&
+      body[field] !== null &&
+      (typeof body[field] !== "string" ||
+        body[field].length > MAX_CONVERSATION_TEXT_LENGTH)
+    ) {
+      return false;
+    }
+  }
+  if (
+    body.manualSkillId !== undefined &&
+    body.manualSkillId !== null &&
+    (typeof body.manualSkillId !== "string" ||
+      !/^[a-z0-9-]{1,64}$/.test(body.manualSkillId))
+  ) {
+    return false;
+  }
+  if (
+    body.expectedRevision !== undefined &&
+    (!Number.isSafeInteger(body.expectedRevision) || body.expectedRevision < 0)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function conversationError(status, code, message) {
+  const error = new Error(message);
+  error.status = status;
+  error.code = code;
+  return error;
+}
+
+async function mutateConversationStore(operation) {
+  const queued = conversationSaveQueue.then(async () => {
+    const store = await readStore(CONVERSATIONS_FILE);
+    if (!validateConversationStore(store)) {
+      throw conversationError(
+        500,
+        "CONVERSATION_STORE_INVALID",
+        "The conversation store has an unexpected format.",
+      );
+    }
+    return operation(store);
+  });
+  conversationSaveQueue = queued.catch(() => {});
+  return queued;
+}
+
+function findConversation(store, id) {
+  return store.conversations.find((conversation) => conversation.id === id);
+}
+
+function conversationWithRevision(conversation) {
+  return { ...conversation, revision: conversation.revision ?? 0 };
+}
+
+function requireExpectedRevision(conversation, expectedRevision) {
+  const currentRevision = conversation.revision ?? 0;
+  if (expectedRevision !== currentRevision) {
+    throw conversationError(
+      409,
+      "CONVERSATION_REVISION_CONFLICT",
+      "This conversation changed elsewhere. Reload it before saving.",
+    );
+  }
+  return currentRevision;
+}
+
+async function saveConversationStore(store) {
+  await atomicSave(CONVERSATIONS_FILE, store, "conversations");
+}
+
 function validateMemoryStore(body) {
   if (
     !body ||
@@ -190,7 +356,7 @@ const server = http.createServer(async (req, res) => {
 
     res.writeHead(204, {
       "Access-Control-Allow-Origin": origin,
-      "Access-Control-Allow-Methods": "GET, PUT, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type",
       "Access-Control-Max-Age": "600",
       Vary: "Origin",
@@ -214,6 +380,211 @@ const server = http.createServer(async (req, res) => {
       );
     }
 
+    if (req.method === "POST" && url.pathname === "/api/conversations") {
+      const body = await readBody(req);
+      if (!validateConversationFields(body, { creating: true })) {
+        return send(
+          res,
+          400,
+          { error: "Conversation fields are invalid." },
+          origin,
+        );
+      }
+
+      const created = await mutateConversationStore(async (store) => {
+        if (findConversation(store, body.id)) {
+          throw conversationError(
+            409,
+            "CONVERSATION_ALREADY_EXISTS",
+            "A conversation with this ID already exists.",
+          );
+        }
+        const now = new Date().toISOString();
+        const conversation = {
+          id: body.id,
+          title: body.title.trim(),
+          messages: body.messages,
+          createdAt: body.createdAt ?? now,
+          updatedAt: body.updatedAt ?? now,
+          mood: body.mood,
+          ...(body.summary !== undefined ? { summary: body.summary } : {}),
+          ...(body.instructions !== undefined
+            ? { instructions: body.instructions }
+            : {}),
+          ...(body.manualSkillId !== undefined
+            ? { manualSkillId: body.manualSkillId }
+            : {}),
+          revision: 1,
+        };
+        store.conversations.push(conversation);
+        await saveConversationStore(store);
+        return conversationWithRevision(conversation);
+      });
+      return send(res, 201, { conversation: created }, origin);
+    }
+
+    const conversationRoute = url.pathname.match(
+      /^\/api\/conversations\/([^/]+)(?:\/(clear))?$/,
+    );
+    if (conversationRoute) {
+      let id;
+      try {
+        id = decodeURIComponent(conversationRoute[1]);
+      } catch {
+        return send(res, 400, { error: "Conversation ID is invalid." }, origin);
+      }
+      if (!validateConversationId(id)) {
+        return send(res, 400, { error: "Conversation ID is invalid." }, origin);
+      }
+
+      if (req.method === "GET" && !conversationRoute[2]) {
+        const store = await readStore(CONVERSATIONS_FILE);
+        if (!validateConversationStore(store)) {
+          throw conversationError(
+            500,
+            "CONVERSATION_STORE_INVALID",
+            "The conversation store has an unexpected format.",
+          );
+        }
+        const conversation = findConversation(store, id);
+        if (!conversation) {
+          return send(res, 404, { error: "Conversation not found." }, origin);
+        }
+        return send(
+          res,
+          200,
+          { conversation: conversationWithRevision(conversation) },
+          origin,
+        );
+      }
+
+      if (req.method === "PUT" && !conversationRoute[2]) {
+        const body = await readBody(req);
+        if (
+          !validateConversationFields(body) ||
+          !Number.isSafeInteger(body.expectedRevision)
+        ) {
+          return send(res, 400, { error: "Conversation update is invalid." }, origin);
+        }
+        const updated = await mutateConversationStore(async (store) => {
+          const current = findConversation(store, id);
+          if (!current) {
+            throw conversationError(404, "CONVERSATION_NOT_FOUND", "Conversation not found.");
+          }
+          const revision = requireExpectedRevision(current, body.expectedRevision);
+          const next = {
+            ...current,
+            ...Object.fromEntries(
+              ["title", "messages", "mood", "summary", "instructions", "manualSkillId"]
+                .filter((field) => Object.hasOwn(body, field))
+                .map((field) => [field, body[field]]),
+            ),
+            updatedAt: new Date().toISOString(),
+            revision: revision + 1,
+          };
+          store.conversations = store.conversations.map((item) =>
+            item.id === id ? next : item,
+          );
+          await saveConversationStore(store);
+          return conversationWithRevision(next);
+        });
+        return send(res, 200, { conversation: updated }, origin);
+      }
+
+      if (req.method === "PATCH" && !conversationRoute[2]) {
+        const body = await readBody(req);
+        if (
+          !body ||
+          typeof body !== "object" ||
+          Object.keys(body).some((key) => !["title", "expectedRevision"].includes(key)) ||
+          typeof body.title !== "string" ||
+          body.title.trim().length === 0 ||
+          body.title.length > 120 ||
+          !Number.isSafeInteger(body.expectedRevision) ||
+          body.expectedRevision < 0
+        ) {
+          return send(res, 400, { error: "Conversation rename is invalid." }, origin);
+        }
+        const renamed = await mutateConversationStore(async (store) => {
+          const current = findConversation(store, id);
+          if (!current) {
+            throw conversationError(404, "CONVERSATION_NOT_FOUND", "Conversation not found.");
+          }
+          const revision = requireExpectedRevision(current, body.expectedRevision);
+          const next = {
+            ...current,
+            title: body.title.trim(),
+            updatedAt: new Date().toISOString(),
+            revision: revision + 1,
+          };
+          store.conversations = store.conversations.map((item) =>
+            item.id === id ? next : item,
+          );
+          await saveConversationStore(store);
+          return conversationWithRevision(next);
+        });
+        return send(res, 200, { conversation: renamed }, origin);
+      }
+
+      if (req.method === "POST" && conversationRoute[2] === "clear") {
+        const body = await readBody(req);
+        if (
+          !body ||
+          Object.keys(body).some((key) => key !== "expectedRevision") ||
+          !Number.isSafeInteger(body.expectedRevision) ||
+          body.expectedRevision < 0
+        ) {
+          return send(res, 400, { error: "Conversation clear request is invalid." }, origin);
+        }
+        const cleared = await mutateConversationStore(async (store) => {
+          const current = findConversation(store, id);
+          if (!current) {
+            throw conversationError(404, "CONVERSATION_NOT_FOUND", "Conversation not found.");
+          }
+          const revision = requireExpectedRevision(current, body.expectedRevision);
+          const next = {
+            ...current,
+            messages: [],
+            mood: "neutral",
+            summary: null,
+            instructions: null,
+            updatedAt: new Date().toISOString(),
+            revision: revision + 1,
+          };
+          store.conversations = store.conversations.map((item) =>
+            item.id === id ? next : item,
+          );
+          await saveConversationStore(store);
+          return conversationWithRevision(next);
+        });
+        return send(res, 200, { conversation: cleared }, origin);
+      }
+
+      if (req.method === "DELETE" && !conversationRoute[2]) {
+        const body = await readBody(req);
+        if (
+          !body ||
+          Object.keys(body).some((key) => key !== "expectedRevision") ||
+          !Number.isSafeInteger(body.expectedRevision) ||
+          body.expectedRevision < 0
+        ) {
+          return send(res, 400, { error: "Conversation delete request is invalid." }, origin);
+        }
+        await mutateConversationStore(async (store) => {
+          const current = findConversation(store, id);
+          if (!current) {
+            throw conversationError(404, "CONVERSATION_NOT_FOUND", "Conversation not found.");
+          }
+          requireExpectedRevision(current, body.expectedRevision);
+          store.conversations = store.conversations.filter((item) => item.id !== id);
+          await saveConversationStore(store);
+        });
+        return send(res, 200, { status: "deleted", id }, origin);
+      }
+
+      return send(res, 405, { error: "Method not allowed." }, origin);
+    }
+
     if (req.method === "PUT" && url.pathname === "/api/conversations") {
       const body = await readBody(req);
 
@@ -226,12 +597,24 @@ const server = http.createServer(async (req, res) => {
         );
       }
 
-      const operation = conversationSaveQueue.then(() =>
-        atomicSave(CONVERSATIONS_FILE, body, "conversations"),
-      );
+      const initialized = await mutateConversationStore(async (store) => {
+        if (store.conversations.length > 0) return false;
+        await saveConversationStore(body);
+        return true;
+      });
 
-      conversationSaveQueue = operation.catch(() => {});
-      await operation;
+      if (!initialized) {
+        return send(
+          res,
+          409,
+          {
+            error:
+              "Whole-store replacement is disabled after conversations exist. Use targeted conversation operations.",
+            code: "CONVERSATION_STORE_REPLACEMENT_DISABLED",
+          },
+          origin,
+        );
+      }
 
       return send(res, 200, { status: "saved" }, origin);
     }
@@ -275,9 +658,8 @@ const server = http.createServer(async (req, res) => {
       res,
       error.status ?? 500,
       {
-        error: error.status
-          ? error.message
-          : "Storage operation failed.",
+        error: error.status ? error.message : "Storage operation failed.",
+        ...(error.code ? { code: error.code } : {}),
       },
       origin,
     );

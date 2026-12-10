@@ -137,6 +137,7 @@ function Live2DViewer({
   const activateExpressionRef = useRef<
     ((index: number) => void) | null
   >(null);
+  const pendingExpressionRef = useRef<number | null>(null);
 
   const characterScaleRef = useRef(characterScale);
   const fitModelRef = useRef<(() => void) | null>(null);
@@ -187,6 +188,7 @@ function Live2DViewer({
       if (activate) {
         activate(index);
       } else {
+        pendingExpressionRef.current = index;
         console.debug(
           "[Lumi Live2D] Expression requested before model is ready:",
           detail,
@@ -345,6 +347,10 @@ function Live2DViewer({
     };
 
     activateExpressionRef.current = activateExpression;
+    if (pendingExpressionRef.current !== null) {
+      pendingExpressionIndex = pendingExpressionRef.current;
+      pendingExpressionRef.current = null;
+    }
 
     const playMotion = (motionId: string) => {
       if (!model || cancelled || disposedRef.current) {

@@ -1,7 +1,7 @@
 ---
 id: general-assistant
-name: General assistant
-description: Helpful conversation and practical technical assistance.
+name: general-assistant
+description: Provides practical conversation and technical assistance. Use when answering general questions or when no more specialized skill is relevant.
 requiredToolIds: []
 ---
 

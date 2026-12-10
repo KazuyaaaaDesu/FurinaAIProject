@@ -3,16 +3,38 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   chatAgent,
   classifyAgentEmotion,
+  listAgentSkills,
   streamAgentChat,
+  type AgentSkill,
+  type AgentSkillTrace,
 } from "./agent-api";
+import {
+  clearConversation as clearStoredConversation,
+  createConversation as createStoredConversation,
+  deleteConversation as deleteStoredConversation,
+  getConversation as getStoredConversation,
+  listConversations,
+  renameConversation as renameStoredConversation,
+  updateConversation as updateStoredConversation,
+  type Conversation,
+  type ConversationMessage,
+  type ConversationMood,
+} from "./conversation-api";
+import {
+  createConversationRecord,
+  findSkillByName,
+  getOrCreateAgentSessionId,
+  isCurrentConversationResponse,
+  parseSkillCommand,
+  selectRestoredConversation,
+  skillLookupErrorMessage,
+} from "./conversation-state.js";
 import SpeechBubble from "./SpeechBubble";
 import "./App.css";
 
-const STORAGE_URL = "http://127.0.0.1:4317/api/conversations";
 const MEMORY_URL = "http://127.0.0.1:4317/api/memories";
 const SPEECH_BRIDGE_URL = "http://127.0.0.1:4318";
-const AGENT_SESSION_ID = crypto.randomUUID();
-const CONVERSATION_ID = "sakura-main";
+const ACTIVE_CONVERSATION_KEY = "lumi-active-conversation-id";
 const EMOTION_CHANNEL = "lumi-avatar-emotion";
 const DISPLAY_MODE_CHANNEL = "lumi-display-mode";
 const AVATAR_COMMAND_KEY = "lumi-avatar-command";
@@ -60,23 +82,6 @@ type Message = {
   role: "system" | "user" | "assistant";
   content: string;
   images?: string[];
-};
-
-type StoredMessage = {
-  role: "user" | "assistant";
-  content: string;
-};
-
-type StoredConversation = {
-  id: string;
-  title: string;
-  messages: StoredMessage[];
-  updatedAt: string;
-};
-
-type ConversationStore = {
-  version: 1;
-  conversations: StoredConversation[];
 };
 
 type StoredMemory = {
@@ -170,11 +175,12 @@ function getErrorMessage(error: unknown): string {
 
 async function chooseLumiEmotion(
   assistantReply: string,
+  sessionId: string,
   signal: AbortSignal,
 ): Promise<LumiEmotion> {
   const emotion = await classifyAgentEmotion(
     assistantReply,
-    AGENT_SESSION_ID,
+    sessionId,
     signal,
   );
   return VALID_EMOTIONS.has(emotion as LumiEmotion)
@@ -229,6 +235,13 @@ function isNoComment(text: string): boolean {
 
 function ChatApp() {
   const [messages, setMessages] = useState<Message[]>([INITIAL_GREETING]);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [activeMood, setActiveMood] = useState<ConversationMood>("neutral");
+  const [activeSkillTrace, setActiveSkillTrace] = useState<AgentSkillTrace | null>(null);
+  const [availableSkills, setAvailableSkills] = useState<AgentSkill[]>([]);
+  const [skillSelectorOpen, setSkillSelectorOpen] = useState(false);
+  const [conversationActionBusy, setConversationActionBusy] = useState(false);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -261,6 +274,9 @@ function ChatApp() {
       ? "sprite"
       : "2d",
   );
+  const activeConversation = conversations.find(
+    ({ id }) => id === activeConversationId,
+  );
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -268,6 +284,11 @@ function ChatApp() {
 
   const messagesRef = useRef<Message[]>([INITIAL_GREETING]);
   const busyRef = useRef(false);
+  const activeConversationIdRef = useRef<string | null>(null);
+  const activeMoodRef = useRef<ConversationMood>("neutral");
+  const revisionsRef = useRef(new Map<string, number>());
+  const dirtyConversationIdsRef = useRef(new Set<string>());
+  const conversationSaveQueuesRef = useRef(new Map<string, Promise<void>>());
 
   const ambientEnabledRef = useRef(false);
   const ambientCheckRunningRef = useRef(false);
@@ -478,49 +499,109 @@ function ChatApp() {
     return () => unsubscribe?.();
   }, []);
 
-  // Restore the saved conversation.
+  const activateConversation = useCallback((conversation: Conversation) => {
+    const restored: Message[] = conversation.messages
+      .filter(
+        (message) =>
+          (message.role === "user" || message.role === "assistant") &&
+          typeof message.content === "string",
+      )
+      .map((message) => ({ role: message.role, content: message.content }));
+    const nextMessages = restored.length ? restored : [INITIAL_GREETING];
+    const mood = conversation.mood ?? "neutral";
+
+    activeConversationIdRef.current = conversation.id;
+    activeMoodRef.current = mood;
+    messagesRef.current = nextMessages;
+    setActiveConversationId(conversation.id);
+    setActiveMood(mood);
+    setActiveSkillTrace(null);
+    setMessages(nextMessages);
+    setInput("");
+    setScreenImage(null);
+    setScreenPreview(null);
+    setError("");
+    window.localStorage.setItem(ACTIVE_CONVERSATION_KEY, conversation.id);
+    getOrCreateAgentSessionId(conversation.id, window.localStorage);
+    emotionChannelRef.current?.postMessage(mood);
+  }, []);
+
+  const updateConversationState = useCallback((saved: Conversation) => {
+    revisionsRef.current.set(saved.id, saved.revision);
+    dirtyConversationIdsRef.current.delete(saved.id);
+    setConversations((current) => {
+      const exists = current.some((item) => item.id === saved.id);
+      return exists
+        ? current.map((item) => item.id === saved.id ? saved : item)
+        : [saved, ...current];
+    });
+  }, []);
+
+  const saveConversation = useCallback(async (
+    conversationMessages: Message[],
+    conversationId = activeConversationIdRef.current,
+    mood = activeMoodRef.current,
+  ) => {
+    if (!conversationId) throw new Error("No active conversation to save.");
+    dirtyConversationIdsRef.current.add(conversationId);
+    const previous = conversationSaveQueuesRef.current.get(conversationId) ??
+      Promise.resolve();
+    const operation = previous.catch(() => {}).then(async () => {
+      const persistedMessages: ConversationMessage[] = conversationMessages
+        .flatMap((message) =>
+          message.role === "user" || message.role === "assistant"
+            ? [{ role: message.role, content: message.content }]
+            : [],
+        );
+      const saved = await updateStoredConversation(
+        conversationId,
+        revisionsRef.current.get(conversationId) ?? 0,
+        { messages: persistedMessages, mood },
+      );
+      updateConversationState(saved);
+      return saved;
+    });
+    const settled = operation.then(() => {}, () => {});
+    conversationSaveQueuesRef.current.set(conversationId, settled);
+    try {
+      return await operation;
+    } finally {
+      if (conversationSaveQueuesRef.current.get(conversationId) === settled) {
+        conversationSaveQueuesRef.current.delete(conversationId);
+      }
+    }
+  }, [updateConversationState]);
+
+  // Restore the last selected conversation, or preserve the legacy default.
   useEffect(() => {
     let cancelled = false;
 
     async function loadConversation() {
       try {
-        const response = await fetch(STORAGE_URL);
-
-        if (!response.ok) {
-          throw new Error(`Storage server returned HTTP ${response.status}`);
-        }
-
-        const store = (await response.json()) as ConversationStore;
-
-        if (store.version !== 1 || !Array.isArray(store.conversations)) {
-          throw new Error("The conversation storage format is invalid.");
-        }
+        let savedConversations = await listConversations();
 
         if (cancelled) return;
-
-        const saved = store.conversations.find(
-          (conversation) => conversation.id === CONVERSATION_ID,
+        revisionsRef.current = new Map(
+          savedConversations.map(({ id, revision }) => [id, revision]),
         );
 
-        const restored: Message[] = (saved?.messages ?? [])
-          .filter(
-            (message) =>
-              (message.role === "user" || message.role === "assistant") &&
-              typeof message.content === "string",
-          )
-          .map((message) => ({
-            role: message.role,
-            content: message.content,
-          }));
+        let selected = selectRestoredConversation(
+          savedConversations,
+          window.localStorage.getItem(ACTIVE_CONVERSATION_KEY),
+        );
+        if (!selected) {
+          const created = await createStoredConversation(
+            createConversationRecord(),
+          );
+          savedConversations = [created];
+          revisionsRef.current.set(created.id, created.revision);
+          selected = created;
+        }
+        if (cancelled) return;
 
-        const initialMessages = restored.length
-          ? restored
-          : [INITIAL_GREETING];
-
-        messagesRef.current = initialMessages;
-        setMessages(initialMessages);
+        setConversations(savedConversations);
+        activateConversation(selected);
         setStorageReady(true);
-        setError("");
       } catch (loadError) {
         if (!cancelled) {
           setError(
@@ -532,6 +613,22 @@ function ChatApp() {
 
     void loadConversation();
 
+    return () => {
+      cancelled = true;
+    };
+  }, [activateConversation]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void listAgentSkills()
+      .then((skills) => {
+        if (!cancelled) setAvailableSkills(skills);
+      })
+      .catch((skillError: unknown) => {
+        if (!cancelled) {
+          console.warn("[Lumi] Skill catalog unavailable:", skillError);
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -589,62 +686,8 @@ function ChatApp() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  const saveConversation = useCallback(async (conversation: Message[]) => {
-    const readResponse = await fetch(STORAGE_URL);
-
-    if (!readResponse.ok) {
-      throw new Error(
-        `Couldn't read local storage: HTTP ${readResponse.status}`,
-      );
-    }
-
-    const store = (await readResponse.json()) as ConversationStore;
-
-    if (store.version !== 1 || !Array.isArray(store.conversations)) {
-      throw new Error("The conversation storage format is invalid.");
-    }
-
-    const savedMessages: StoredMessage[] = conversation
-      .filter(
-        (message) => message.role === "user" || message.role === "assistant",
-      )
-      .map((message) => ({
-        role: message.role as "user" | "assistant",
-        content: message.content,
-      }));
-
-    const updatedConversation: StoredConversation = {
-      id: CONVERSATION_ID,
-      title: "Lumi",
-      messages: savedMessages,
-      updatedAt: new Date().toISOString(),
-    };
-
-    const exists = store.conversations.some(
-      (item) => item.id === CONVERSATION_ID,
-    );
-
-    const updatedStore: ConversationStore = {
-      version: 1,
-      conversations: exists
-        ? store.conversations.map((item) =>
-            item.id === CONVERSATION_ID ? updatedConversation : item,
-          )
-        : [...store.conversations, updatedConversation],
-    };
-
-    const saveResponse = await fetch(STORAGE_URL, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(updatedStore),
-    });
-
-    if (!saveResponse.ok) {
-      throw new Error(
-        `Couldn't save conversation: HTTP ${saveResponse.status}`,
-      );
-    }
-  }, []);
+  const conversationNavigationDisabled =
+    busy || conversationActionBusy || !storageReady;
 
   // Persist the complete memory list. Only update UI state after success.
   async function persistMemories(nextMemories: StoredMemory[]) {
@@ -791,6 +834,15 @@ function ChatApp() {
       return;
     }
 
+    const requestConversationId = activeConversationIdRef.current;
+    if (!requestConversationId) return;
+    const requestSessionId = getOrCreateAgentSessionId(
+      requestConversationId,
+      window.localStorage,
+    );
+    const requestConversation = conversations.find(
+      ({ id }) => id === requestConversationId,
+    );
     const video = ambientVideoRef.current;
     const previousFrame = previousFrameRef.current;
 
@@ -813,9 +865,19 @@ function ChatApp() {
 
       const result = await chatAgent({
         channel: "ambient",
-        conversationId: CONVERSATION_ID,
-        sessionId: AGENT_SESSION_ID,
+        conversationId: requestConversationId,
+        sessionId: requestSessionId,
         history: [],
+        conversationContext: {
+          mood: requestConversation?.mood ?? "neutral",
+          ...(requestConversation?.summary
+            ? { summary: requestConversation.summary }
+            : {}),
+          ...(requestConversation?.instructions
+            ? { instructions: requestConversation.instructions }
+            : {}),
+        },
+        manualSkillId: requestConversation?.manualSkillId ?? null,
         text:
           "Look at this current desktop screenshot. " +
           "Make one brief, natural in-character comment only if " +
@@ -824,7 +886,13 @@ function ChatApp() {
           "exactly NO_COMMENT.",
         image: { mimeType: "image/jpeg", data: currentFrame },
       });
-      if (!ambientEnabledRef.current) return;
+      if (
+        !ambientEnabledRef.current ||
+        !isCurrentConversationResponse(
+          requestConversationId,
+          activeConversationIdRef.current,
+        )
+      ) return;
 
       const remark = cleanAssistantText(result.message.content);
 
@@ -852,6 +920,7 @@ function ChatApp() {
         ...messagesRef.current,
         { role: "assistant", content: remark },
       ];
+      let replyMood = activeMoodRef.current;
 
       messagesRef.current = updatedMessages;
       setMessages(updatedMessages);
@@ -875,10 +944,20 @@ function ChatApp() {
       try {
         const emotion = await chooseLumiEmotion(
           remark,
+          requestSessionId,
           new AbortController().signal,
         );
 
-        if (ambientEnabledRef.current) {
+        if (
+          ambientEnabledRef.current &&
+          isCurrentConversationResponse(
+            requestConversationId,
+            activeConversationIdRef.current,
+          )
+        ) {
+          replyMood = emotion;
+          activeMoodRef.current = emotion;
+          setActiveMood(emotion);
           emotionChannelRef.current?.postMessage(emotion);
         }
       } catch (emotionError) {
@@ -893,7 +972,16 @@ function ChatApp() {
       }
 
       try {
-        await saveConversation(updatedMessages);
+        if (isCurrentConversationResponse(
+          requestConversationId,
+          activeConversationIdRef.current,
+        )) {
+          await saveConversation(
+            updatedMessages,
+            requestConversationId,
+            replyMood,
+          );
+        }
       } catch (saveError) {
         console.warn(
           "[Lumi] Could not save ambient comment:",
@@ -901,6 +989,10 @@ function ChatApp() {
         );
       }
     } catch (ambientError) {
+      if (!isCurrentConversationResponse(
+        requestConversationId,
+        activeConversationIdRef.current,
+      )) return;
       const errorMessage = getErrorMessage(ambientError);
 
       console.error("[Lumi] Ambient check failed:", ambientError);
@@ -1152,10 +1244,123 @@ function ChatApp() {
     }
   }
 
+  async function setManualSkillSelection(
+    manualSkillId: string | null,
+    conversationId = activeConversationIdRef.current,
+  ) {
+    if (!conversationId) throw new Error("No active conversation to update.");
+    setConversationActionBusy(true);
+    try {
+      const saved = await updateStoredConversation(
+        conversationId,
+        revisionsRef.current.get(conversationId) ?? 0,
+        { manualSkillId },
+      );
+      updateConversationState(saved);
+      if (conversationId === activeConversationIdRef.current) {
+        setActiveSkillTrace(null);
+      }
+      setSkillSelectorOpen(false);
+    } finally {
+      setConversationActionBusy(false);
+    }
+  }
+
+  async function appendLocalAssistantMessage(
+    content: string,
+    conversationId = activeConversationIdRef.current,
+  ) {
+    if (!conversationId || conversationId !== activeConversationIdRef.current) return;
+    const updated = [...messagesRef.current, { role: "assistant" as const, content }];
+    messagesRef.current = updated;
+    setMessages(updated);
+    await saveConversation(updated, conversationId, activeMoodRef.current);
+  }
+
   async function sendMessage() {
     const text = input.trim();
 
-    if ((!text && !screenImage) || busy || !storageReady) return;
+    const requestConversationId = activeConversationIdRef.current;
+    if (busy || !storageReady || !requestConversationId) return;
+    const skillCommand = parseSkillCommand(text);
+    if (skillCommand?.type === "selector") {
+      setInput("");
+      setError("");
+      try {
+        const skills = await listAgentSkills();
+        setAvailableSkills(skills);
+        setSkillSelectorOpen(true);
+      } catch (skillError) {
+        setError(`Couldn't load installed skills: ${getErrorMessage(skillError)}`);
+      }
+      return;
+    }
+    if (skillCommand?.type === "off") {
+      setInput("");
+      setError("");
+      try {
+        await setManualSkillSelection(null, requestConversationId);
+        await appendLocalAssistantMessage(
+          "Manual skill selection is off. Lumi will choose skills automatically.",
+          requestConversationId,
+        );
+      } catch (skillError) {
+        setError(`Couldn't update skill selection: ${getErrorMessage(skillError)}`);
+      }
+      return;
+    }
+    if (skillCommand?.type === "select") {
+      setInput("");
+      setError("");
+      try {
+        const skills = await listAgentSkills();
+        setAvailableSkills(skills);
+        const selected = findSkillByName(skills, skillCommand.name);
+        if (!selected) {
+          setError(skillLookupErrorMessage(skillCommand.name));
+          return;
+        }
+        await setManualSkillSelection(selected.id, requestConversationId);
+        await appendLocalAssistantMessage(
+          `Manual skill selected: ${selected.name}. Its instructions will be included in Lumi's next response.`,
+          requestConversationId,
+        );
+      } catch (skillError) {
+        setError(`Couldn't update skill selection: ${getErrorMessage(skillError)}`);
+      }
+      return;
+    }
+    if (skillCommand?.type === "list") {
+      setInput("");
+      setError("");
+      try {
+        const skills = await listAgentSkills();
+        setAvailableSkills(skills);
+        const activeId = conversations.find(({ id }) =>
+          id === requestConversationId
+        )?.manualSkillId;
+        const listing = skills.length
+          ? skills.map(({ id, name, description }) =>
+            `• ${name} (${id})${id === activeId ? " — active" : ""}\n  ${description}`
+          ).join("\n")
+          : "No skills are currently installed.";
+        await appendLocalAssistantMessage(
+          `Installed skills:\n${listing}\n\nUse /skill to select one or /skill off to return to automatic selection.`,
+          requestConversationId,
+        );
+      } catch (skillError) {
+        setError(`Couldn't list installed skills: ${getErrorMessage(skillError)}`);
+      }
+      return;
+    }
+    if (!text && !screenImage) return;
+    const requestSessionId = getOrCreateAgentSessionId(
+      requestConversationId,
+      window.localStorage,
+    );
+    const requestConversation = conversations.find(
+      ({ id }) => id === requestConversationId,
+    );
 
     const attachedImage = screenImage;
 
@@ -1190,6 +1395,10 @@ function ChatApp() {
     let finalReply = "";
 
     const updateAssistantMessage = (chunk: string) => {
+      if (!isCurrentConversationResponse(
+        requestConversationId,
+        activeConversationIdRef.current,
+      )) return;
       rawReply += chunk;
       finalReply = cleanAssistantText(rawReply);
 
@@ -1209,12 +1418,31 @@ function ChatApp() {
     };
 
     try {
+      await saveConversation(
+        updatedMessages,
+        requestConversationId,
+        activeMoodRef.current,
+      );
+      if (!isCurrentConversationResponse(
+        requestConversationId,
+        activeConversationIdRef.current,
+      )) return;
       const recentHistory = updatedMessages.slice(-8);
       await streamAgentChat(
         {
           channel: attachedImage ? "vision" : "chat",
-          conversationId: CONVERSATION_ID,
-          sessionId: AGENT_SESSION_ID,
+          conversationId: requestConversationId,
+          sessionId: requestSessionId,
+          conversationContext: {
+            mood: activeMoodRef.current,
+            ...(requestConversation?.summary
+              ? { summary: requestConversation.summary }
+              : {}),
+            ...(requestConversation?.instructions
+              ? { instructions: requestConversation.instructions }
+              : {}),
+          },
+          manualSkillId: requestConversation?.manualSkillId ?? null,
           history: recentHistory.slice(0, -1).map((message) => ({
             role: message.role === "user" ? "user" as const : "assistant" as const,
             content: message.content,
@@ -1224,10 +1452,22 @@ function ChatApp() {
             ? { image: { mimeType: "image/jpeg" as const, data: attachedImage } }
             : {}),
           signal: controller.signal,
+          onSkillTrace: (trace) => {
+            if (isCurrentConversationResponse(
+              requestConversationId,
+              activeConversationIdRef.current,
+            )) {
+              setActiveSkillTrace(trace);
+            }
+          },
         },
         updateAssistantMessage,
       );
 
+      if (!isCurrentConversationResponse(
+        requestConversationId,
+        activeConversationIdRef.current,
+      )) return;
       finalReply = cleanAssistantText(rawReply);
 
       if (!finalReply) {
@@ -1263,8 +1503,15 @@ function ChatApp() {
       try {
         const emotion = await chooseLumiEmotion(
           finalReply,
+          requestSessionId,
           controller.signal,
         );
+        if (!isCurrentConversationResponse(
+          requestConversationId,
+          activeConversationIdRef.current,
+        )) return;
+        activeMoodRef.current = emotion;
+        setActiveMood(emotion);
         emotionChannelRef.current?.postMessage(emotion);
       } catch (emotionError) {
         if (
@@ -1275,17 +1522,32 @@ function ChatApp() {
         }
 
         console.warn("[Lumi] Emotion classification failed:", emotionError);
+        activeMoodRef.current = "neutral";
+        setActiveMood("neutral");
         emotionChannelRef.current?.postMessage("neutral");
       }
 
       try {
-        await saveConversation(completeConversation);
+        if (isCurrentConversationResponse(
+          requestConversationId,
+          activeConversationIdRef.current,
+        )) {
+          await saveConversation(
+            completeConversation,
+            requestConversationId,
+            activeMoodRef.current,
+          );
+        }
       } catch (saveError) {
         setError(
           `Lumi replied, but saving failed: ${getErrorMessage(saveError)}`,
         );
       }
     } catch (sendError) {
+      if (!isCurrentConversationResponse(
+        requestConversationId,
+        activeConversationIdRef.current,
+      )) return;
       if (
         sendError instanceof DOMException &&
         sendError.name === "AbortError"
@@ -1313,7 +1575,11 @@ function ChatApp() {
         setMessages(partialConversation);
 
         try {
-          await saveConversation(partialConversation);
+          await saveConversation(
+            partialConversation,
+            requestConversationId,
+            activeMoodRef.current,
+          );
         } catch (saveError) {
           console.warn("[Lumi] Could not save partial reply:", saveError);
         }
@@ -1333,31 +1599,156 @@ function ChatApp() {
     }
   }
 
+  async function startNewConversation() {
+    if (busyRef.current || conversationActionBusy || !storageReady) return;
+    setConversationActionBusy(true);
+    try {
+      const currentId = activeConversationIdRef.current;
+      if (currentId && dirtyConversationIdsRef.current.has(currentId)) {
+        await saveConversation(
+          messagesRef.current,
+          currentId,
+          activeMoodRef.current,
+        );
+      }
+      const created = await createStoredConversation(createConversationRecord());
+      revisionsRef.current.set(created.id, created.revision);
+      setConversations((current) => [created, ...current]);
+      activateConversation(created);
+    } catch (createError) {
+      setError(`Couldn't create a new chat: ${getErrorMessage(createError)}`);
+    } finally {
+      setConversationActionBusy(false);
+    }
+  }
+
+  async function switchConversation(conversationId: string) {
+    if (
+      conversationId === activeConversationIdRef.current ||
+      busyRef.current ||
+      conversationActionBusy ||
+      !storageReady
+    ) return;
+
+    setConversationActionBusy(true);
+    try {
+      const currentId = activeConversationIdRef.current;
+      if (currentId && dirtyConversationIdsRef.current.has(currentId)) {
+        await saveConversation(
+          messagesRef.current,
+          currentId,
+          activeMoodRef.current,
+        );
+      }
+
+      const selected = await getStoredConversation(conversationId);
+      updateConversationState(selected);
+      activateConversation(selected);
+    } catch (switchError) {
+      setError(`Couldn't switch chats: ${getErrorMessage(switchError)}`);
+    } finally {
+      setConversationActionBusy(false);
+    }
+  }
+
+  async function renameCurrentConversation(conversationId: string) {
+    if (busyRef.current || conversationActionBusy) return;
+    const conversation = conversations.find(({ id }) => id === conversationId);
+    if (!conversation) return;
+    const title = window.prompt("Rename conversation", conversation.title)?.trim();
+    if (!title || title === conversation.title) return;
+
+    setConversationActionBusy(true);
+    try {
+      const renamed = await renameStoredConversation(
+        conversationId,
+        revisionsRef.current.get(conversationId) ?? conversation.revision,
+        title,
+      );
+      updateConversationState(renamed);
+    } catch (renameError) {
+      setError(`Couldn't rename this chat: ${getErrorMessage(renameError)}`);
+    } finally {
+      setConversationActionBusy(false);
+    }
+  }
+
+  async function deleteOneConversation(conversationId: string) {
+    if (busyRef.current || conversationActionBusy) return;
+    const conversation = conversations.find(({ id }) => id === conversationId);
+    if (!conversation) return;
+    if (!window.confirm(`Delete "${conversation.title}" and its messages? This cannot be undone.`)) {
+      return;
+    }
+
+    setConversationActionBusy(true);
+    try {
+      await deleteStoredConversation(
+        conversationId,
+        revisionsRef.current.get(conversationId) ?? conversation.revision,
+      );
+      revisionsRef.current.delete(conversationId);
+      dirtyConversationIdsRef.current.delete(conversationId);
+      window.localStorage.removeItem(`lumi-agent-session:${conversationId}`);
+      const remaining = conversations.filter(({ id }) => id !== conversationId);
+      setConversations(remaining);
+
+      if (activeConversationIdRef.current === conversationId) {
+        activeConversationIdRef.current = null;
+        setActiveConversationId(null);
+        activeMoodRef.current = "neutral";
+        setActiveMood("neutral");
+        messagesRef.current = [INITIAL_GREETING];
+        setMessages(messagesRef.current);
+        window.localStorage.removeItem(ACTIVE_CONVERSATION_KEY);
+        const next = selectRestoredConversation(remaining, null);
+        if (next) {
+          const restored = await getStoredConversation(next.id);
+          updateConversationState(restored);
+          activateConversation(restored);
+        } else {
+          const created = await createStoredConversation(createConversationRecord());
+          revisionsRef.current.set(created.id, created.revision);
+          setConversations([created]);
+          activateConversation(created);
+        }
+      }
+    } catch (deleteError) {
+      setError(`Couldn't delete this chat: ${getErrorMessage(deleteError)}`);
+    } finally {
+      setConversationActionBusy(false);
+    }
+  }
+
   async function clearConversation() {
-    if (busy || !storageReady) return;
-
+    const conversationId = activeConversationIdRef.current;
+    if (!conversationId || busyRef.current || conversationActionBusy || !storageReady) return;
     const confirmed = window.confirm(
-      "Clear Lumi's saved conversation? This cannot be undone.",
+      "Clear only this conversation's messages and context? This cannot be undone.",
     );
-
     if (!confirmed) return;
 
-    const freshMessages = [INITIAL_GREETING];
-
-    messagesRef.current = freshMessages;
-    setMessages(freshMessages);
-    setInput("");
-    setScreenImage(null);
-    setScreenPreview(null);
-    setError("");
-
+    setConversationActionBusy(true);
     try {
-      await saveConversation(freshMessages);
-      emotionChannelRef.current?.postMessage("neutral");
-    } catch (saveError) {
-      setError(
-        `Couldn't clear the saved conversation: ${getErrorMessage(saveError)}`,
+      const cleared = await clearStoredConversation(
+        conversationId,
+        revisionsRef.current.get(conversationId) ?? 0,
       );
+      updateConversationState(cleared);
+      const freshMessages = [INITIAL_GREETING];
+      messagesRef.current = freshMessages;
+      setMessages(freshMessages);
+      activeMoodRef.current = "neutral";
+      setActiveMood("neutral");
+      setInput("");
+      setScreenImage(null);
+      setScreenPreview(null);
+      setError("");
+      emotionChannelRef.current?.postMessage("neutral");
+    } catch (clearError) {
+      setError(`Couldn't clear this chat: ${getErrorMessage(clearError)}`);
+    } finally {
+      setConversationActionBusy(false);
     }
   }
 
@@ -1383,6 +1774,74 @@ function ChatApp() {
 
   return (
     <main className="sakura-app">
+      <aside className="conversation-sidebar" aria-label="Conversation history">
+        <div className="conversation-sidebar-heading">
+          <div>
+            <p className="conversation-eyebrow">YOUR CHATS</p>
+            <h2>Conversations</h2>
+          </div>
+          <button
+            type="button"
+            className="new-conversation-button"
+            onClick={() => void startNewConversation()}
+            disabled={conversationNavigationDisabled}
+          >
+            + New Chat
+          </button>
+        </div>
+
+        <div className="conversation-list">
+          {conversations
+            .slice()
+            .sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""))
+            .map((conversation) => (
+              <article
+                className={`conversation-item ${
+                  conversation.id === activeConversationId ? "active" : ""
+                }`}
+                key={conversation.id}
+              >
+                <button
+                  type="button"
+                  className="conversation-select"
+                  onClick={() => void switchConversation(conversation.id)}
+                  disabled={conversationNavigationDisabled}
+                  aria-current={conversation.id === activeConversationId ? "page" : undefined}
+                  title={conversationNavigationDisabled && busy ? "Wait for the current reply to finish." : "Open conversation"}
+                >
+                  <span className="conversation-title">{conversation.title}</span>
+                  <span className="conversation-meta">
+                    {conversation.mood ?? "neutral"} · {conversation.messages.length} messages
+                  </span>
+                </button>
+                <div className="conversation-item-actions">
+                  <button
+                    type="button"
+                    onClick={() => void renameCurrentConversation(conversation.id)}
+                    disabled={conversationNavigationDisabled}
+                    aria-label={`Rename ${conversation.title}`}
+                    title="Rename"
+                  >
+                    Rename
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void deleteOneConversation(conversation.id)}
+                    disabled={conversationNavigationDisabled}
+                    aria-label={`Delete ${conversation.title}`}
+                    title="Delete"
+                  >
+                    Delete
+                  </button>
+                </div>
+              </article>
+            ))}
+          {conversations.length === 0 && (
+            <p className="conversation-empty">Your saved chats will appear here.</p>
+          )}
+        </div>
+      </aside>
+
       <section className="chat-shell">
         <header className="app-header">
           <div className="brand">
@@ -1391,10 +1850,23 @@ function ChatApp() {
             </div>
             <div>
               <h1>Lumi</h1>
-              <p>
+              <p className="active-conversation-label" title={activeConversation?.title}>
                 <span className="status-dot" />
-                Local companion
+                {activeConversation?.title ?? "Local companion"} · {activeMood}
               </p>
+              {activeSkillTrace?.selected.length ? (
+                <p className="skill-trace-label" title={activeSkillTrace.selected.map(({ reason }) => reason).join("\n")}>
+                  {activeConversation?.manualSkillId
+                    ? `Skill: ${availableSkills.find(({ id }) => id === activeConversation.manualSkillId)?.name ?? activeConversation.manualSkillId}`
+                    : `Skills (automatic): ${activeSkillTrace.selected.map(({ name }) => name.replace(/-/g, " ")).join(", ")}`}
+                </p>
+              ) : (
+                <p className="skill-trace-label">
+                  Skill: {activeConversation?.manualSkillId
+                    ? availableSkills.find(({ id }) => id === activeConversation.manualSkillId)?.name ?? activeConversation.manualSkillId
+                    : "Automatic"}
+                </p>
+              )}
             </div>
           </div>
 
@@ -1518,17 +1990,96 @@ function ChatApp() {
             >
               Memories ({memories.length})
             </button>
+            <button
+              type="button"
+              className="capture-button"
+              onClick={() => {
+                void listAgentSkills()
+                  .then((skills) => {
+                    setAvailableSkills(skills);
+                    setSkillSelectorOpen(true);
+                  })
+                  .catch((skillError: unknown) => {
+                    setError(`Couldn't load installed skills: ${getErrorMessage(skillError)}`);
+                  });
+              }}
+              disabled={busy || conversationActionBusy || !storageReady}
+              title="Select a skill for this conversation"
+            >
+              Skills
+            </button>
 
             <button
               type="button"
               className="clear-button"
               onClick={() => void clearConversation()}
-              disabled={busy || !storageReady}
+              disabled={conversationNavigationDisabled || !activeConversationId}
+              title="Clear only the selected conversation"
             >
               Clear chat
             </button>
           </div>
         </header>
+
+        {skillSelectorOpen && (
+          <section className="skill-selector" aria-label="Select a skill">
+            <div className="skill-selector-heading">
+              <div>
+                <h2>Conversation skill</h2>
+                <p>Choose instructions to apply to this conversation. Tool permissions do not change.</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSkillSelectorOpen(false)}
+                aria-label="Close skill selector"
+              >
+                ×
+              </button>
+            </div>
+            <div className="skill-selector-list">
+              {availableSkills.map((skill) => (
+                <button
+                  type="button"
+                  className={`skill-selector-item ${
+                    activeConversation?.manualSkillId === skill.id ? "active" : ""
+                  }`}
+                  key={skill.id}
+                  onClick={() => {
+                    void setManualSkillSelection(skill.id).catch((skillError: unknown) => {
+                      setError(`Couldn't select skill: ${getErrorMessage(skillError)}`);
+                    });
+                  }}
+                  disabled={busy || conversationActionBusy}
+                  aria-pressed={activeConversation?.manualSkillId === skill.id}
+                >
+                  <strong>{skill.name}</strong>
+                  <span>{skill.description}</span>
+                </button>
+              ))}
+              {availableSkills.length === 0 && (
+                <p className="skill-selector-empty">No skills are currently installed.</p>
+              )}
+            </div>
+            <div className="skill-selector-footer">
+              <span>
+                Active: {activeConversation?.manualSkillId
+                  ? availableSkills.find(({ id }) => id === activeConversation.manualSkillId)?.name ?? activeConversation.manualSkillId
+                  : "Automatic selection"}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  void setManualSkillSelection(null).catch((skillError: unknown) => {
+                    setError(`Couldn't clear skill selection: ${getErrorMessage(skillError)}`);
+                  });
+                }}
+                disabled={!activeConversation?.manualSkillId || busy || conversationActionBusy}
+              >
+                Clear selection
+              </button>
+            </div>
+          </section>
+        )}
 
         <div className="privacy-notice">
           <span aria-hidden="true">??</span>
@@ -1721,7 +2272,7 @@ function ChatApp() {
                 void sendMessage();
               }
             }}
-            placeholder="Talk to Lumi..."
+            placeholder="Talk to Lumi... Try /skill or /skills"
             rows={2}
             disabled={busy || !storageReady}
             aria-label="Message Lumi"

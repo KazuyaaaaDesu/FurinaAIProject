@@ -1,7 +1,7 @@
 ---
 id: vision-analysis
-name: Vision analysis
-description: Analyze an image using visible evidence only.
+name: vision-analysis
+description: Analyzes images and screenshots using visible evidence only. Use when the user asks about image contents, visual details, or screenshot interpretation.
 requiredToolIds: []
 ---
 

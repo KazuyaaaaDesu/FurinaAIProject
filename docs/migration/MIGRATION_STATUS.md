@@ -11,6 +11,11 @@
 - Implemented the shared agent core, separate client policies, versioned
   loopback API, client adapters, declarative skills, and read-only registered
   tools.
+- Implemented persistent multi-conversation management for React with UUID
+  IDs, last-active restoration, targeted storage operations, per-conversation
+  mood/context, rename, clear, delete, revision checks, and agent-session
+  isolation. WPF retains its existing single saved conversation while writing
+  through the targeted revision-checked API; Discord remains nonpersistent.
 - Updated workspace scripts and build configuration. Root `public/` remains
   the Vite public directory; the web build is isolated in `apps/web/dist/`.
 - Updated architecture, API, skills/security, client-compatibility,
@@ -36,15 +41,17 @@
 
 | Check | Result |
 |---|---|
-| `node --test` | 26 passed, 0 failed |
+| `npm test` | 33 passed, 0 failed |
 | `npm run build --workspace @lumi/web` | Passed; output isolated to `apps/web/dist/` |
-| `dotnet build apps\desktop-wpf\Fufuu.Wpf.csproj` | Passed; no warnings or errors |
+| WPF build with isolated output path | Passed; 0 warnings, 0 errors |
 | `node --check` for agent API, core, and Discord JavaScript | Passed |
 | `scripts/check-migration-baseline.ps1` | Passed; ports available and protected data contents not read |
 
 The web build reports an existing large pet-stage JavaScript chunk. No
 conversation or memory content was used in tests; the storage integration test
-uses a temporary directory.
+uses a temporary directory. The default WPF output path was locked by an
+already-running `Fufuu.Wpf` process, so the build was verified in a separate
+output directory without stopping or replacing that process.
 
 `npm run lint` is not clean: it reports 10 findings in the relocated,
 pre-existing React viewer files (`Live2DViewer.tsx`, `PetStageHost.tsx`,

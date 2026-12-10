@@ -2,6 +2,15 @@ import { createHash } from "node:crypto";
 
 const CLIENT_IDS = new Set(["react", "wpf", "discord"]);
 const CHANNELS = new Set(["chat", "voice", "ambient", "vision"]);
+const CONVERSATION_MOODS = new Set([
+  "neutral",
+  "happy",
+  "pout",
+  "shy",
+  "smug",
+  "surprised",
+  "sparkle",
+]);
 
 export class AgentError extends Error {
   constructor(status, code, message, details) {
@@ -48,6 +57,8 @@ export function validateChatRequest(body, config) {
     "history",
     "message",
     "activeSkillIds",
+    "manualSkillId",
+    "conversationContext",
   ]);
   rejectUnknownKeys(body, allowed);
 
@@ -58,6 +69,27 @@ export function validateChatRequest(body, config) {
   validateOpaqueId(body.sessionId, "sessionId");
   if (body.conversationId !== undefined) {
     validateOpaqueId(body.conversationId, "conversationId");
+  }
+  const conversationContext = body.conversationContext ?? {};
+  if (
+    !isRecord(conversationContext) ||
+    Object.keys(conversationContext).some(
+      (key) => !["mood", "summary", "instructions"].includes(key),
+    ) ||
+    (conversationContext.mood !== undefined &&
+      !CONVERSATION_MOODS.has(conversationContext.mood)) ||
+    (conversationContext.summary !== undefined &&
+      (typeof conversationContext.summary !== "string" ||
+        conversationContext.summary.length > 4000)) ||
+    (conversationContext.instructions !== undefined &&
+      (typeof conversationContext.instructions !== "string" ||
+        conversationContext.instructions.length > 8000))
+  ) {
+    throw new AgentError(
+      400,
+      "CONVERSATION_CONTEXT_INVALID",
+      "conversationContext must contain a supported mood and bounded text fields.",
+    );
   }
   if (!Array.isArray(body.history) || body.history.length > 100) {
     throw new AgentError(400, "HISTORY_INVALID", "history must contain at most 100 messages.");
@@ -127,6 +159,17 @@ export function validateChatRequest(body, config) {
   if (skillIds.some((id) => !policy.allowedSkillIds.includes(id))) {
     throw new AgentError(403, "SKILL_FORBIDDEN", "A requested skill is not allowed for this client.");
   }
+  const manualSkillId = body.manualSkillId ?? null;
+  if (
+    manualSkillId !== null &&
+    (typeof manualSkillId !== "string" ||
+      !/^[a-z0-9-]{1,64}$/.test(manualSkillId))
+  ) {
+    throw new AgentError(400, "SKILL_INVALID", "manualSkillId must be an installed skill ID or null.");
+  }
+  if (manualSkillId && !policy.allowedSkillIds.includes(manualSkillId)) {
+    throw new AgentError(403, "SKILL_FORBIDDEN", "The selected skill is not allowed for this client.");
+  }
 
   return {
     requestId: body.requestId,
@@ -136,7 +179,9 @@ export function validateChatRequest(body, config) {
     sessionId: body.sessionId,
     history: body.history,
     message: { text: body.message.text, images },
+    conversationContext,
     activeSkillIds: skillIds,
+    manualSkillId,
     policy,
     imageBytes: totalImageBytes,
   };
@@ -154,6 +199,7 @@ export function validateChatResponse(response) {
     "model",
     "finishReason",
     "warnings",
+    "skillTrace",
   ]);
   if (
     !isRecord(response) ||
@@ -172,11 +218,61 @@ export function validateChatResponse(response) {
       !isOpaqueId(response.conversationId)) ||
     (response.warnings !== undefined &&
       (!Array.isArray(response.warnings) ||
-        response.warnings.some((warning) => typeof warning !== "string")))
+        response.warnings.some((warning) => typeof warning !== "string"))) ||
+    (response.skillTrace !== undefined && !isSkillTrace(response.skillTrace))
   ) {
     throw new AgentError(500, "RESPONSE_INVALID", "Agent produced an invalid chat response.");
   }
   return response;
+}
+
+function isSkillTrace(trace) {
+  if (!isRecord(trace) || Object.keys(trace).some(
+    (key) => ![
+      "activationMode",
+      "available",
+      "selected",
+      "loadedInstructions",
+      "skillMdLoaded",
+      "loadedResources",
+      "instructionsIncludedInRequest",
+      "warnings",
+    ].includes(key),
+  )) return false;
+  if (
+    !["manual", "automatic"].includes(trace.activationMode) ||
+    !Array.isArray(trace.available) ||
+    !Array.isArray(trace.selected) ||
+    !Array.isArray(trace.loadedInstructions) ||
+    !Array.isArray(trace.skillMdLoaded) ||
+    !Array.isArray(trace.loadedResources) ||
+    typeof trace.instructionsIncludedInRequest !== "boolean" ||
+    trace.available.some((skill) =>
+      !isRecord(skill) ||
+      typeof skill.id !== "string" ||
+      typeof skill.name !== "string" ||
+      typeof skill.description !== "string"
+    ) ||
+    trace.selected.some((skill) =>
+      !isRecord(skill) ||
+      typeof skill.id !== "string" ||
+      typeof skill.name !== "string" ||
+      typeof skill.reason !== "string" ||
+      typeof skill.automatic !== "boolean"
+    ) ||
+    trace.loadedInstructions.some((id) => typeof id !== "string") ||
+    trace.skillMdLoaded.some((id) => typeof id !== "string") ||
+    trace.loadedResources.some((resource) =>
+      !isRecord(resource) ||
+      typeof resource.skillId !== "string" ||
+      typeof resource.path !== "string" ||
+      typeof resource.mediaType !== "string"
+    ) ||
+    (trace.warnings !== undefined &&
+      (!Array.isArray(trace.warnings) ||
+        trace.warnings.some((warning) => typeof warning !== "string")))
+  ) return false;
+  return true;
 }
 
 export function selectHistory(history, limit) {

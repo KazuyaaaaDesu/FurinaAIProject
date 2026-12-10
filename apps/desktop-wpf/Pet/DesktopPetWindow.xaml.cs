@@ -2,6 +2,7 @@
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Threading;
@@ -87,6 +88,8 @@ public partial class DesktopPetWindow : Window
     private bool _webReady;
     private bool _initializationStarted;
     private bool _isClosing;
+    private string _currentEmotion = "neutral";
+    private long _speechSequenceGeneration;
 
     private long? _reactionToken;
     private DispatcherTimer? _reactionTimer;
@@ -440,6 +443,7 @@ public partial class DesktopPetWindow : Window
                     LogDiagnostic("Pet stage reported ready.");
                     _webReady = true;
                     SendSettings();
+                    SetEmotion(_currentEmotion);
 
                     if (!_roamTimer.IsEnabled)
                         _roamTimer.Start();
@@ -658,18 +662,38 @@ public partial class DesktopPetWindow : Window
         }
     }
 
-    public void Speak(string text, int durationMs = 4000)
+    public void SetEmotion(string emotion)
+    {
+        Interlocked.Increment(ref _speechSequenceGeneration);
+        _currentEmotion = emotion;
+        SendToWeb(new
+        {
+            type = "emotion",
+            emotion
+        });
+    }
+
+    public void Speak(
+        string text,
+        int durationMs = 4000,
+        string? emotion = null)
     {
         SendToWeb(new
         {
             type = "speak",
             text,
-            duration = durationMs
+            duration = durationMs,
+            emotion
         });
     }
 
-    public void SpeakSequence(string fullText, int durationPerSentenceMs = 4500)
+    public void SpeakSequence(
+        string fullText,
+        int durationPerSentenceMs = 4500,
+        string? emotion = null)
     {
+        var sequenceGeneration =
+            Interlocked.Increment(ref _speechSequenceGeneration);
         var sentences = System.Text.RegularExpressions.Regex
             .Split(fullText, @"(?<=[.!?])\s+")
             .Where(s => !string.IsNullOrWhiteSpace(s))
@@ -677,7 +701,7 @@ public partial class DesktopPetWindow : Window
 
         if (sentences.Count == 0)
         {
-            Speak(fullText, durationPerSentenceMs);
+            Speak(fullText, durationPerSentenceMs, emotion);
             return;
         }
 
@@ -685,11 +709,20 @@ public partial class DesktopPetWindow : Window
         {
             foreach (var sentence in sentences)
             {
-                if (_isClosing)
+                if (_isClosing ||
+                    sequenceGeneration != Interlocked.Read(
+                        ref _speechSequenceGeneration))
                     break;
 
                 await System.Windows.Application.Current.Dispatcher.InvokeAsync(
-                    () => Speak(sentence, durationPerSentenceMs));
+                    () =>
+                    {
+                        if (sequenceGeneration == Interlocked.Read(
+                                ref _speechSequenceGeneration))
+                        {
+                            Speak(sentence, durationPerSentenceMs, emotion);
+                        }
+                    });
 
                 await Task.Delay(durationPerSentenceMs + 600);
             }

@@ -25,7 +25,7 @@ test("registered skills are declarative and parse their metadata", async () => {
   const parsed = parseSkillDocument([
     "---",
     "id: local-example",
-    "name: Example",
+    "name: local-example",
     "description: Declarative example.",
     "requiredToolIds: []",
     "---",
@@ -33,13 +33,23 @@ test("registered skills are declarative and parse their metadata", async () => {
   ].join("\n"));
   assert.equal(parsed.instructions, "Instructions are data only.");
   assert.throws(() => parseSkillDocument("console.log('not a skill')"));
+  const toolMetadata = parseSkillDocument([
+    "---",
+    "name: requests-model-list",
+    "description: Describes a tool requirement.",
+    "allowed-tools: Bash(git:*) Read",
+    "---",
+    "Metadata does not authorize these tools.",
+  ].join("\n"));
+  assert.equal(toolMetadata.allowedTools, "Bash(git:*) Read");
+  assert.deepEqual(toolMetadata.requiredToolIds, []);
 });
 
 test("skill metadata cannot grant a tool permission", async () => {
   const skill = parseSkillDocument([
     "---",
     "id: requests-model-list",
-    "name: Request model list",
+    "name: requests-model-list",
     "description: Describes a tool requirement.",
     "requiredToolIds: [ollama.list_models]",
     "---",
@@ -69,7 +79,7 @@ test("skill registry rejects references to unregistered tool IDs", () => {
   const skill = parseSkillDocument([
     "---",
     "id: requests-missing-tool",
-    "name: Missing tool",
+    "name: requests-missing-tool",
     "description: This should not register.",
     "requiredToolIds: [shell.execute]",
     "---",
@@ -87,7 +97,7 @@ test("skill activation is isolated between client sessions", () => {
   const skill = parseSkillDocument([
     "---",
     "id: session-isolation",
-    "name: Session isolation",
+    "name: session-isolation",
     "description: Validates activation scope.",
     "requiredToolIds: []",
     "---",

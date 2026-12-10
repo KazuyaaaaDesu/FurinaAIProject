@@ -118,8 +118,13 @@
                         BorderThickness="1"
                         CornerRadius="15"
                         Padding="14">
-                    <DockPanel LastChildFill="True">
-                        <StackPanel DockPanel.Dock="Top">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <StackPanel Grid.Row="0">
                             <TextBlock Text="YOUR COMPANION"
                                        Foreground="#AA9BB8"
                                        FontSize="10"
@@ -168,7 +173,8 @@
                                        FontSize="10"
                                        FontWeight="Bold"
                                        Margin="2,0,0,9"/>
-                            <Button Style="{StaticResource PillButton}"
+                            <Button x:Name="NewChatButton"
+                                    Style="{StaticResource PillButton}"
                                     Content="＋   New chat"
                                     HorizontalContentAlignment="Left"
                                     Click="NewChatButton_Click"
@@ -199,7 +205,19 @@
                                     Margin="0,0,0,7"/>
 
                         </StackPanel>
-                        <StackPanel DockPanel.Dock="Bottom"
+                        <ScrollViewer Grid.Row="1"
+                                      VerticalScrollBarVisibility="Auto"
+                                      Margin="0,10,0,4">
+                            <StackPanel>
+                                <TextBlock Text="CONVERSATIONS"
+                                           Foreground="#AA9BB8"
+                                           FontSize="10"
+                                           FontWeight="Bold"
+                                           Margin="2,0,0,9"/>
+                                <StackPanel x:Name="ConversationsPanel"/>
+                            </StackPanel>
+                        </ScrollViewer>
+                        <StackPanel Grid.Row="2"
                                     Margin="0,14,0,0">
                             <Border Height="1"
                                     Background="#30263D"
@@ -208,18 +226,18 @@
                                        Foreground="#D9C4EE"
                                        FontSize="10"
                                        FontWeight="Bold"/>
-                            <TextBlock Text="Chat requests go to Ollama on this computer. This starter does not write to your existing conversation or memory files."
+                            <TextBlock Text="Chat requests use your local agent. Saved chats and memories remain separate."
                                        Foreground="#9C8DA9"
                                        FontSize="10"
                                        LineHeight="15"
                                        TextWrapping="Wrap"
                                        Margin="0,7,0,0"/>
-                            <TextBlock Text="WPF migration · Phase 1"
+                            <TextBlock Text="WPF desktop"
                                        Foreground="#766783"
                                        FontSize="10"
                                        Margin="0,12,0,0"/>
                         </StackPanel>
-                    </DockPanel>
+                    </Grid>
                 </Border>
 
                 <!-- Conversation -->
@@ -239,50 +257,36 @@
                                 BorderThickness="0,0,0,1"
                                 Padding="18,15">
                             <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
                                 <StackPanel>
-                                    <TextBlock Text="Chat with Lumi"
+                                    <TextBlock x:Name="ActiveConversationTitle"
+                                               Text="Chat with Lumi"
                                                Foreground="#FFF0FC"
                                                FontSize="16"
                                                FontWeight="SemiBold"/>
-                                    <TextBlock Text="A little corner of Fontaine, running locally."
+                                    <TextBlock x:Name="ActiveMoodText"
+                                               Text="Mood · neutral"
                                                Foreground="#AA9BB8"
                                                FontSize="11"
                                                Margin="0,4,0,0"/>
                                 </StackPanel>
-                                <Button Grid.Column="1"
+                                <Button x:Name="ClearConversationButton"
+                                        Grid.Column="1"
                                         Style="{StaticResource PillButton}"
-                                        Content="Clear view"
+                                        Content="Clear Chat"
                                         HorizontalAlignment="Right"
                                         VerticalAlignment="Center"
-                                        Click="NewChatButton_Click"/>
+                                        Click="ClearChatButton_Click"/>
                             </Grid>
                         </Border>
                         <ScrollViewer x:Name="MessagesScroll"
                                       Grid.Row="1"
                                       VerticalScrollBarVisibility="Auto"
                                       Padding="18,16">
-                            <StackPanel x:Name="MessagesPanel">
-                                <Border Background="#211A2C"
-                                        BorderBrush="#493958"
-                                        BorderThickness="1"
-                                        CornerRadius="13,13,13,3"
-                                        Padding="14"
-                                        HorizontalAlignment="Left"
-                                        MaxWidth="570"
-                                        Margin="0,0,25,14">
-                                    <StackPanel>
-                                        <TextBlock Text="Lumi  ·  just now"
-                                                   Foreground="#D7B9F0"
-                                                   FontSize="10"
-                                                   FontWeight="SemiBold"
-                                                   Margin="0,0,0,7"/>
-                                        <TextBlock Text="Oh? You're here. What is it? ♡"
-                                                   Foreground="#EEE6F5"
-                                                   FontSize="13"
-                                                   TextWrapping="Wrap"/>
-                                    </StackPanel>
-                                </Border>
-                            </StackPanel>
+                            <StackPanel x:Name="MessagesPanel"/>
                         </ScrollViewer>
                         <Border Grid.Row="2"
                                 Background="#15111F"

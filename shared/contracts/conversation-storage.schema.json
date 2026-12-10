@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lumi.local/contracts/conversation-storage-v1.schema.json",
+  "title": "Lumi conversation storage",
+  "description": "Version 1 store envelope retained for compatibility; conversation metadata is optional when reading legacy records.",
+  "$defs": {
+    "mood": {
+      "type": "string",
+      "enum": ["neutral", "happy", "pout", "shy", "smug", "surprised", "sparkle"]
+    },
+    "message": {
+      "type": "object",
+      "required": ["role", "content"],
+      "properties": {
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "content": { "type": "string", "maxLength": 100000 }
+      },
+      "additionalProperties": true
+    },
+    "conversation": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "messages": {
+          "type": "array",
+          "maxItems": 10000,
+          "items": { "$ref": "#/$defs/message" }
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "mood": { "$ref": "#/$defs/mood" },
+        "summary": { "type": ["string", "null"], "maxLength": 100000 },
+        "instructions": { "type": ["string", "null"], "maxLength": 100000 },
+        "manualSkillId": {
+          "type": ["string", "null"],
+          "pattern": "^[a-z0-9-]{1,64}$",
+          "description": "Optional conversation-scoped skill selection; null uses automatic selection."
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Added by targeted conversation API operations; legacy records default to revision 0 at read time."
+        }
+      },
+      "additionalProperties": true
+    },
+    "store": {
+      "type": "object",
+      "required": ["version", "conversations"],
+      "properties": {
+        "version": { "const": 1 },
+        "conversations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/conversation" }
+        }
+      },
+      "additionalProperties": true
+    },
+    "newConversation": {
+      "type": "object",
+      "required": ["id", "title", "messages", "mood"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "messages": {
+          "type": "array",
+          "maxItems": 10000,
+          "items": { "$ref": "#/$defs/message" }
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "mood": { "$ref": "#/$defs/mood" },
+        "summary": { "type": ["string", "null"], "maxLength": 100000 },
+        "instructions": { "type": ["string", "null"], "maxLength": 100000 },
+        "manualSkillId": {
+          "type": ["string", "null"],
+          "pattern": "^[a-z0-9-]{1,64}$"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

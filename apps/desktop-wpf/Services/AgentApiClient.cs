@@ -38,7 +38,8 @@ public sealed class AgentApiClient
         IEnumerable<AgentChatTurn> history,
         string text,
         string? imageBase64 = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        AgentConversationContext? conversationContext = null)
     {
         using var request = CreateRequest(
             "chat",
@@ -48,7 +49,8 @@ public sealed class AgentApiClient
             sessionId,
             history,
             text,
-            imageBase64);
+            imageBase64,
+            conversationContext);
         using var response = await Http.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
@@ -86,7 +88,8 @@ public sealed class AgentApiClient
         string text,
         string? imageBase64,
         Action<string> onDelta,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        AgentConversationContext? conversationContext = null)
     {
         using var request = CreateRequest(
             "chat/stream",
@@ -96,7 +99,8 @@ public sealed class AgentApiClient
             sessionId,
             history,
             text,
-            imageBase64);
+            imageBase64,
+            conversationContext);
         using var response = await Http.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
@@ -174,6 +178,50 @@ public sealed class AgentApiClient
                 "The Lumi agent API stream ended before completion.");
     }
 
+    public async Task<string> ClassifyEmotionAsync(
+        string clientId,
+        string sessionId,
+        string text,
+        CancellationToken cancellationToken = default)
+    {
+        var payload = new
+        {
+            requestId = Guid.NewGuid().ToString("D"),
+            clientId,
+            sessionId,
+            text
+        };
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            new Uri(BaseUri, "api/v1/emotion"))
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(payload, JsonOptions),
+                Encoding.UTF8,
+                "application/json")
+        };
+        using var response = await Http.SendAsync(request, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+            throw await CreateApiExceptionAsync(response, cancellationToken);
+
+        await using var stream =
+            await response.Content.ReadAsStreamAsync(cancellationToken);
+        using var document = await JsonDocument.ParseAsync(
+            stream,
+            cancellationToken: cancellationToken);
+        var root = document.RootElement;
+        if (!root.TryGetProperty("apiVersion", out var version) ||
+            version.GetString() != "1.0" ||
+            !root.TryGetProperty("emotion", out var emotion) ||
+            emotion.ValueKind != JsonValueKind.String)
+        {
+            throw new InvalidDataException(
+                "The Lumi agent API returned an invalid emotion response.");
+        }
+
+        return emotion.GetString() ?? "neutral";
+    }
+
     private static HttpRequestMessage CreateRequest(
         string path,
         string clientId,
@@ -182,7 +230,8 @@ public sealed class AgentApiClient
         string sessionId,
         IEnumerable<AgentChatTurn> history,
         string text,
-        string? imageBase64)
+        string? imageBase64,
+        AgentConversationContext? conversationContext)
     {
         var message = new Dictionary<string, object?>
         {
@@ -211,6 +260,18 @@ public sealed class AgentApiClient
         };
         if (!string.IsNullOrWhiteSpace(conversationId))
             payload["conversationId"] = conversationId;
+        if (conversationContext is not null)
+        {
+            var context = new Dictionary<string, object?>
+            {
+                ["mood"] = conversationContext.Mood
+            };
+            if (!string.IsNullOrWhiteSpace(conversationContext.Summary))
+                context["summary"] = conversationContext.Summary;
+            if (!string.IsNullOrWhiteSpace(conversationContext.Instructions))
+                context["instructions"] = conversationContext.Instructions;
+            payload["conversationContext"] = context;
+        }
 
         return new HttpRequestMessage(
             HttpMethod.Post,
@@ -252,3 +313,8 @@ public sealed class AgentApiClient
 }
 
 public sealed record AgentChatTurn(string Role, string Content);
+
+public sealed record AgentConversationContext(
+    string Mood,
+    string? Summary = null,
+    string? Instructions = null);

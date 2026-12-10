@@ -10,7 +10,7 @@
 | Memory policy | Relevant notes, up to 8; falls back to 5 ranked/recent notes | All stored memories (up to 200) | No shared memory |
 | AI personality | `apps/web/src/Personality.md` | `apps/desktop-wpf/Assets/Personality.md` | Same WPF personality source |
 | Avatar behavior | `apps/web/src/LumiPersonality.ts`; not an AI prompt | Pet/WebView behavior in WPF and web assets | N/A |
-| Conversation persistence | `sakura-main` via storage API 4317 | `sakura-main` via storage API 4317; temporary New Chat is not saved | Process memory, keyed separately by guild/user and text/voice |
+| Conversation persistence | Persistent multiple conversations via targeted storage API 4317; restores the last active chat | `sakura-main` via storage API 4317; preserves its existing saved-history and temporary New Chat behavior | Process memory, keyed separately by guild/user and text/voice |
 | Reset behavior | Existing storage-backed conversation controls | Existing saved-history protections and temporary New Chat | `!lumi reset` clears text history only; voice history remains |
 | Images | Request-only JPEG; not saved in conversation history | Request-only JPEG; not saved in conversation history | Not used |
 | Speech output | Existing desktop bridge if present; optional browser bridge URL at 4318 is not implemented in this repository | Existing OmniVoice service on 8765 and local WAV playback | Existing OmniVoice 8765, PCM conversion, and Discord player |
@@ -36,6 +36,36 @@ history lifecycle and persistence. Server-side client policies independently
 enforce context and memory behavior; callers cannot select a model or raise
 their limits.
 
+## Persistent conversation state
+
+React's New Chat creates a UUID-backed conversation without modifying the
+previous record. Each record stores its own message history and mood, plus
+optional summary and temporary instructions. The browser remembers the last
+active conversation ID; switching reloads that record. Rename, clear, and
+delete target one conversation, with confirmation for destructive actions.
+Revision conflicts block stale updates rather than replacing newer data.
+
+Agent session IDs remain separate from storage conversation IDs. React keeps
+one session ID per conversation, sends only that conversation's history and
+context, and discards late results that do not belong to the selected chat.
+Global personality files, memories, voice preferences, and avatar preferences
+are not conversation-owned. The React and WPF/Discord personality sources
+remain separate.
+
+Legacy version-1 records remain readable with optional metadata absent; the
+application does not auto-rewrite them. The old whole-store `PUT` route is
+accepted only while the store has no records. Once conversations exist, it
+returns HTTP 409 and clients must use targeted revision-checked operations.
+
+## Shared skills
+
+React, WPF, and Discord route model requests through the same agent core.
+Each request is evaluated against the requesting client's allowed skill
+metadata, and the configured local model may select zero or multiple relevant
+skills. The core loads only selected instructions and requested resources;
+manual session activation remains available. The selector does not alter
+client personality, memory, history, voice, or tool policy.
+
 ## Personality and prompt preservation
 
 - React's AI personality remains `apps/web/src/Personality.md`, supplemented
@@ -54,8 +84,10 @@ their limits.
 - Root `public/` is still Vite's public source and remains the source of the
   WPF WebView model/motion/vendor assets. Vite now emits to `apps/web/dist/`;
   the old root `dist/` output remains untouched.
-- The WPF chat client still uses the existing storage API and write-conflict
-  checks; its local speech service continues to target OmniVoice port 8765.
+- The WPF chat client still uses `sakura-main` and its existing history policy.
+  It now reads and revision-checks only that record when saving, so a WPF save
+  cannot replace React's other conversations. Its local speech service continues
+  to target OmniVoice port 8765.
 - Discord voice still performs recording, Whisper transcription, wake-word
   handling, text/voice history selection, synthesis, PCM conversion, and
   Discord playback. Only text-generation transport changed.

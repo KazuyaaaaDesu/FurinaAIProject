@@ -12,6 +12,7 @@ const REPOSITORY_ROOT = resolve(BOT_SOURCE_DIR, "../../..");
 dotenv.config({ path: join(REPOSITORY_ROOT, "discord-bot", ".env") });
 
 const { chatAgent } = await import("./agent-api.js");
+const { resetTextHistory } = await import("./history.js");
 const {
   configureVoiceAssistant,
   joinLumiVoice,
@@ -105,7 +106,7 @@ client.on("messageCreate", async (message) => {
   }
 
   if (isCommand && /^reset$/i.test(commandText)) {
-    histories.delete(`text:${message.guild.id}:${message.author.id}`);
+    resetTextHistory(histories, message.guild.id, message.author.id);
     await message.reply("I've cleared our conversation history.");
     return;
   }

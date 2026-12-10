@@ -88,3 +88,15 @@ were not modified.
 - Runtime parity still requires local model, speech, Discord, and GUI tests.
 - No cleanup was attempted for root directories that may contain ignored
   environments, generated output, or tracked backup files.
+
+## Persistent multi-conversation implementation
+
+| Area | Implementation | Verification |
+|---|---|---|
+| React state and UI | `apps/web/src/App.tsx`, `conversation-api.ts`, `conversation-state.js`, and `App.css` provide UUID-based New Chat, listing, switching, rename, per-chat clear/delete, last-active restoration, per-chat mood/context, isolated agent sessions, and stale-response guards. | Production build plus state/API regression tests. |
+| Storage API | `services/storage/server.js` provides targeted conversation CRUD and revision checks while retaining version-1 legacy reads. Whole-store replacement is limited to empty stores. | Storage integration tests use a temporary data directory and verify isolation, conflict rejection, independent records, and memory independence. |
+| Agent context | `core/agent/policies.js`, `core/agent/agent.js`, `apps/web/src/agent-api.ts`, and the API contract carry validated conversation mood, summary, and temporary instructions separately from global personality. | Agent API tests verify selected history/context prompt assembly and invalid context rejection. |
+| WPF/Discord compatibility | WPF retains its single `sakura-main` history behavior but now uses targeted revision-checked writes. Discord remains nonpersistent; its reset helper clears only text history. | WPF build and Discord reset/history tests. |
+
+Protected conversation and memory JSON files were not read or written during
+implementation or tests; storage tests use disposable temporary directories.

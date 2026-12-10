@@ -52,7 +52,9 @@ is preserved; Vite writes the new build to `apps/web/dist/`.
 - **Agent core** applies client/channel policy, selects text or vision models,
   loads the correct personality and runtime overlay, retrieves memories through
   the storage HTTP API, assembles prompts, invokes Ollama, and propagates
-  cancellation.
+  cancellation. It discovers Agent Skills metadata, uses the configured local
+  model to select relevant skills per request, and progressively loads only
+  selected instructions/resources for all clients.
 - **Agent API** validates requests, owns HTTP/SSE lifecycle and error
   handling, exposes health/capability/skill/tool endpoints, and enforces the
   tool allowlist. It does not own conversation persistence or speech.
@@ -88,9 +90,9 @@ silently start duplicate service instances.
 ## Client policies
 
 - React: 7 prior messages plus the current message; server-side relevant-memory
-  selection; storage-backed conversation; React personality source.
+  selection; persistent multi-conversation storage; React personality source.
 - WPF: 29 prior messages plus the current message; all saved memories; existing
-  storage conflict checks and temporary-chat reset semantics; WPF personality.
+  `sakura-main` history policy and temporary-chat behavior; WPF personality.
 - Discord: up to 20 in-process history messages plus the current message; no
   shared memory or transcript persistence; distinct text/voice keys and WPF
   personality.
@@ -99,13 +101,37 @@ The React and WPF/Discord personality sources remain distinct. Runtime/channel
 overlays are supplemental and do not replace either personality file.
 `LumiPersonality.ts` remains avatar behavior, not an AI prompt.
 
+## Persistent React conversations
+
+- Storage retains the version-1 `{ version, conversations }` envelope and
+  accepts legacy records without inventing timestamps, mood, or other metadata.
+  Targeted `POST`, `GET`, `PUT`, `PATCH`, `POST .../clear`, and `DELETE`
+  operations create, retrieve, update, rename, clear, and delete one record.
+- Targeted mutations use per-record revisions. A stale revision returns HTTP
+  409. Whole-store `PUT` is retained only for an initially empty store; once
+  records exist, replacement is rejected so legacy clients cannot silently
+  erase newer conversations.
+- React creates UUID conversation IDs, keeps the selected ID in local storage,
+  restores it on restart (falling back to the legacy `sakura-main` record), and
+  stores messages, mood, optional summary, and temporary instructions per
+  conversation. Clear and delete act only on the confirmed selected record.
+- Agent session IDs remain distinct from conversation IDs and are stored
+  separately per React conversation. This scopes active skill state; each
+  request carries only the selected chat's history and context.
+- WPF remains on its existing `sakura-main` saved history and temporary chat
+  behavior, but reads/writes that record through targeted revision-checked
+  operations. Discord remains nonpersistent with separate in-process text and
+  voice histories.
+
 ## Skills and tools
 
 Skills are Markdown instructions with constrained metadata and cannot execute
-code or grant permissions. The server validates required tool IDs and enforces
-per-client access independently. The current tool registry is explicit and
-read-only; it contains no shell, process, terminal, arbitrary filesystem,
-filesystem-write, or generic URL execution tool.
+code or grant permissions. The shared registry supports Agent Skills
+frontmatter and bounded resources; scripts are data and are never executed.
+The server validates legacy required tool IDs and enforces per-client access
+independently. The current tool registry is explicit and read-only; it
+contains no shell, process, terminal, arbitrary filesystem, filesystem-write,
+or generic URL execution tool.
 
 ## Asset and data boundaries
 

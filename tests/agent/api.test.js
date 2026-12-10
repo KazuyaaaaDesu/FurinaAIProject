@@ -26,6 +26,18 @@ function mockFetchFactory({ onOllamaRequest, ollamaResponse } = {}) {
     }
     if (url === `${config.ollamaUrl}/api/chat`) {
       const body = JSON.parse(options.body);
+      const isSkillSelection = body.messages.some(
+        (message) => message.role === "system" &&
+          (message.content.includes("You select relevant Agent Skills") ||
+            message.content.includes("already manually activated")),
+      );
+      if (isSkillSelection) {
+        return new Response(encodedChunk({
+          message: { content: '{"selections":[]}' },
+          done: true,
+          done_reason: "stop",
+        }), { status: 200 });
+      }
       onOllamaRequest?.(body, options);
       return ollamaResponse
         ? ollamaResponse(body, options)
@@ -70,9 +82,17 @@ test("health and capability endpoints report versioned API without changing lega
   const capabilities = await (await fetch(`${base}/api/v1/capabilities`)).json();
   assert.deepEqual(capabilities.clients.map((client) => client.id), ["react", "wpf", "discord"]);
   assert.equal(capabilities.features.emotion, true);
+  for (const [clientId, expected] of [
+    ["react", ["general-assistant", "vision-analysis"]],
+    ["wpf", ["general-assistant", "vision-analysis"]],
+    ["discord", ["general-assistant"]],
+  ]) {
+    const skills = await (await fetch(`${base}/api/v1/skills?clientId=${clientId}`)).json();
+    assert.deepEqual(skills.skills.map(({ id }) => id), expected);
+  }
 });
 
-test("emotion classification is server-prompted, bounded, and available only to React", async (t) => {
+test("emotion classification is server-prompted, bounded, and uses each client's policy", async (t) => {
   let observed;
   const base = await withServer(t, mockFetchFactory({
     onOllamaRequest: (body) => { observed = body; },
@@ -107,6 +127,21 @@ test("emotion classification is server-prompted, bounded, and available only to 
   assert.equal(observed.messages[0].role, "system");
   assert.match(observed.messages[0].content, /Classify the emotion/);
 
+  const wpfPayload = {
+    ...payload,
+    requestId: "61dfdaef-e800-437b-b586-a6d17b337e91",
+    clientId: "wpf",
+  };
+  const wpfResponse = await fetch(`${base}/api/v1/emotion`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(wpfPayload),
+  });
+  assert.equal(wpfResponse.status, 200);
+  assert.equal((await wpfResponse.json()).emotion, "happy");
+  assert.equal(observed.model, config.clientModels.wpf.text);
+  assert.deepEqual(observed.options, config.generationOptions.wpf.emotion);
+
   const forbidden = await fetch(`${base}/api/v1/emotion`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -140,6 +175,63 @@ test("JSON chat selects policy model and forwards a validated vision image", asy
   assert.deepEqual(observed.messages.at(-1).images, [request.message.images[0].data]);
 });
 
+test("chat receives only the selected conversation's mood and context", async (t) => {
+  let observed;
+  const base = await withServer(t, mockFetchFactory({
+    onOllamaRequest: (body) => { observed = body; },
+  }));
+  const request = chatPayload({
+    conversationId: "selected-chat",
+    history: [{ role: "user", content: "selected history" }],
+    conversationContext: {
+      mood: "shy",
+      summary: "selected summary",
+      instructions: "Keep this discussion concise.",
+    },
+  });
+  const response = await fetch(`${base}/api/v1/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+  assert.equal(response.status, 200);
+  const prompt = observed.messages[0].content;
+  assert.match(prompt, /Current mood: shy/);
+  assert.match(prompt, /selected summary/);
+  assert.match(prompt, /Keep this discussion concise/);
+  assert.equal(observed.messages[1].content, "selected history");
+  assert.equal(config.personalityPaths.react, "apps/web/src/Personality.md");
+
+  const invalid = await fetch(`${base}/api/v1/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(chatPayload({
+      conversationContext: { mood: "overwrite-personality" },
+    })),
+  });
+  assert.equal(invalid.status, 400);
+});
+
+test("manual skill selected through the agent API is forced into the generation request", async (t) => {
+  let observed;
+  const base = await withServer(t, mockFetchFactory({
+    onOllamaRequest: (body) => { observed = body; },
+  }));
+  const response = await fetch(`${base}/api/v1/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(chatPayload({ manualSkillId: "general-assistant" })),
+  });
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.equal(result.skillTrace.activationMode, "manual");
+  assert.deepEqual(result.skillTrace.selected.map(({ id }) => id), ["general-assistant"]);
+  assert.deepEqual(result.skillTrace.skillMdLoaded, ["general-assistant"]);
+  assert.equal(result.skillTrace.instructionsIncludedInRequest, true);
+  assert.match(observed.messages[0].content, /<skill-instructions>/);
+  assert.match(observed.messages[0].content, /<\/skill-instructions>/);
+});
+
 test("SSE chat emits ordered meta, delta and terminal events", async (t) => {
   const base = await withServer(t, mockFetchFactory());
   const response = await fetch(`${base}/api/v1/chat/stream`, {
@@ -150,9 +242,11 @@ test("SSE chat emits ordered meta, delta and terminal events", async (t) => {
   assert.equal(response.headers.get("content-type"), "text/event-stream; charset=utf-8");
   const text = await response.text();
   assert.match(text, /event: meta/);
+  assert.match(text, /event: skills/);
   assert.match(text, /event: delta/);
   assert.match(text, /event: done/);
   assert.ok(text.indexOf("event: meta") < text.indexOf("event: delta"));
+  assert.ok(text.indexOf("event: skills") < text.indexOf("event: delta"));
   assert.ok(text.indexOf("event: delta") < text.indexOf("event: done"));
 });
 
