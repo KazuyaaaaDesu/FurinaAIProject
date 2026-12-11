@@ -45,3 +45,16 @@ export function findSkillByName<T extends { id: string; name: string }>(
 ): T | undefined;
 
 export function skillLookupErrorMessage(name: string): string;
+
+export function buildMemorySaveRequest(
+  revision: number,
+  memories: readonly unknown[],
+): { version: 1; expectedRevision: number; memories: readonly unknown[] };
+
+export function classifyMemorySaveResponse(
+  status: number,
+  payload: { revision?: number } | null,
+):
+  | { kind: "conflict" }
+  | { kind: "error"; status: number }
+  | { kind: "saved"; revision: number | null };

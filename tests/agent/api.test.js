@@ -391,3 +391,93 @@ test("invalid content type and malformed JSON return structured errors", async (
   assert.equal(malformed.status, 400);
   assert.equal((await malformed.json()).error.code, "JSON_INVALID");
 });
+
+test("duplicate tool request ids are rejected while the first is still in flight", async (t) => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const base = await withServer(t, async (url) => {
+    if (url === `${config.ollamaUrl}/api/tags`) {
+      await gate;
+      return new Response(JSON.stringify({ models: [{ name: "llama3.1:latest" }] }), { status: 200 });
+    }
+    throw new Error(`Unexpected outbound URL: ${url}`);
+  });
+
+  const body = JSON.stringify({
+    requestId: "8f1c7a52-3f0e-4a4e-9d4f-1b2c3d4e5f60",
+    clientId: "react",
+    sessionId: "tool-duplicate-session",
+    arguments: {},
+    authorization: { confirmed: true },
+  });
+  const invoke = () => fetch(`${base}/api/v1/tools/ollama.list_models/invoke`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body,
+  });
+
+  const first = invoke();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const duplicate = await invoke();
+  assert.equal(duplicate.status, 409);
+  assert.equal((await duplicate.json()).error.code, "REQUEST_ID_CONFLICT");
+
+  release();
+  assert.equal((await first).status, 200);
+
+  // The id is released with the request, so it can be used again afterwards.
+  assert.equal((await invoke()).status, 200);
+});
+
+test("cancelling a running tool request aborts its upstream call", async (t) => {
+  let sawAbort = false;
+  const base = await withServer(t, async (url, options = {}) => {
+    if (url === `${config.ollamaUrl}/api/tags`) {
+      await new Promise((resolve) => {
+        if (options.signal?.aborted) {
+          sawAbort = true;
+          resolve();
+          return;
+        }
+        options.signal?.addEventListener("abort", () => {
+          sawAbort = true;
+          resolve();
+        }, { once: true });
+        const timer = setTimeout(resolve, 5000);
+        timer.unref?.();
+      });
+      throw new DOMException("Aborted", "AbortError");
+    }
+    throw new Error(`Unexpected outbound URL: ${url}`);
+  });
+
+  const requestId = "c2b3f0a1-6f0e-4a5f-9d1a-2c3d4e5f6071";
+  const payload = {
+    requestId,
+    clientId: "react",
+    sessionId: "tool-cancel-session",
+    arguments: {},
+    authorization: { confirmed: true },
+  };
+
+  const invocation = fetch(`${base}/api/v1/tools/ollama.list_models/invoke`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 150));
+
+  const cancellation = await fetch(`${base}/api/v1/requests/${requestId}/cancel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clientId: "react", sessionId: "tool-cancel-session" }),
+  });
+  assert.equal(cancellation.status, 200);
+  assert.equal((await cancellation.json()).status, "cancellation_requested");
+
+  const response = await invocation;
+  assert.equal(response.status, 499);
+  assert.equal((await response.json()).error.code, "REQUEST_CANCELLED");
+  assert.equal(sawAbort, true, "the tool's upstream fetch should have been aborted");
+});

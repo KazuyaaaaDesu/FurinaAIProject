@@ -14,6 +14,7 @@ import {
 } from "../../core/agent/policies.js";
 import { loadSkillRegistry } from "../../core/agent/skill-registry.js";
 import { createToolRegistry } from "../../core/agent/tool-registry.js";
+import { validateAgentConfig } from "../../core/agent/upstream-config.js";
 
 const API_PREFIX = "/api/v1";
 const DEFAULT_CONFIG_PATH = new URL("../../shared/config/agent.json", import.meta.url);
@@ -27,7 +28,11 @@ export async function createAgentServer({
   tools,
   agent,
 } = {}) {
-  const resolvedConfig = config ?? JSON.parse(await readFile(DEFAULT_CONFIG_PATH, "utf8"));
+  // Validated at startup, not at first use: an upstream pointed somewhere
+  // unexpected should stop the service from coming up, not fail one request later.
+  const resolvedConfig = validateAgentConfig(
+    config ?? JSON.parse(await readFile(DEFAULT_CONFIG_PATH, "utf8")),
+  );
   const toolRegistry = tools ?? createToolRegistry(resolvedConfig, fetchImpl);
   const skillRegistry = skills ?? await loadSkillRegistry(projectRoot, {
     registeredToolIds: toolRegistry.registeredIds(),
@@ -238,41 +243,71 @@ export async function createAgentServer({
       }
       const policy = resolvedConfig.clientPolicies[body.clientId];
       const startedAt = Date.now();
-      let result;
+
+      // The same contract chat already enforces: one active request per
+      // requestId, a concurrency ceiling, and the request is registered so
+      // /requests/{id}/cancel can find it while the tool is still running.
+      if (activeRequests.has(body.requestId)) {
+        throw new AgentError(409, "REQUEST_ID_CONFLICT", "requestId is already active.");
+      }
+      if (activeRequests.size >= resolvedConfig.maxConcurrentRequests) {
+        throw new AgentError(429, "CONCURRENCY_LIMIT", "Agent request capacity is full.");
+      }
+
+      const controller = new AbortController();
+      activeRequests.set(body.requestId, {
+        controller,
+        clientId: body.clientId,
+        sessionId: body.sessionId,
+      });
+      request.once("aborted", () => controller.abort(new Error("Client disconnected.")));
+      response.once("close", () => {
+        if (!response.writableEnded) controller.abort(new Error("Client disconnected."));
+      });
+
       try {
-        result = await toolRegistry.invoke(toolMatch[1], {
-          clientId: body.clientId,
-          arguments: body.arguments,
-          confirmed: body.authorization?.confirmed === true,
-          allowedIds: policy.allowedToolIds,
-        });
-      } catch (error) {
+        let result;
+        try {
+          result = await toolRegistry.invoke(toolMatch[1], {
+            clientId: body.clientId,
+            arguments: body.arguments,
+            confirmed: body.authorization?.confirmed === true,
+            allowedIds: policy.allowedToolIds,
+            signal: controller.signal,
+          });
+        } catch (error) {
+          if (controller.signal.aborted) {
+            throw new AgentError(499, "REQUEST_CANCELLED", "The tool request was cancelled.");
+          }
+          console.info(JSON.stringify({
+            event: "agent-tool-call",
+            requestId: body.requestId,
+            clientId: body.clientId,
+            toolId: toolMatch[1],
+            status: "failed",
+            code: error.code ?? "TOOL_FAILED",
+            durationMs: Date.now() - startedAt,
+          }));
+          throw error;
+        }
         console.info(JSON.stringify({
           event: "agent-tool-call",
           requestId: body.requestId,
           clientId: body.clientId,
           toolId: toolMatch[1],
-          status: "failed",
-          code: error.code ?? "TOOL_FAILED",
+          status: "completed",
           durationMs: Date.now() - startedAt,
         }));
-        throw error;
+        return sendJson(response, 200, {
+          apiVersion: resolvedConfig.apiVersion,
+          requestId: body.requestId,
+          toolId: toolMatch[1],
+          status: "completed",
+          result,
+        });
+      } finally {
+        activeRequests.delete(body.requestId);
       }
-      console.info(JSON.stringify({
-        event: "agent-tool-call",
-        requestId: body.requestId,
-        clientId: body.clientId,
-        toolId: toolMatch[1],
-        status: "completed",
-        durationMs: Date.now() - startedAt,
-      }));
-      return sendJson(response, 200, {
-        apiVersion: resolvedConfig.apiVersion,
-        requestId: body.requestId,
-        toolId: toolMatch[1],
-        status: "completed",
-        result,
-      });
     }
 
     const cancelMatch = url.pathname.match(/^\/api\/v1\/requests\/([0-9a-f-]{36})\/cancel$/i);

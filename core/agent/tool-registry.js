@@ -1,4 +1,5 @@
 import { AgentError, isRecord, rejectUnknownKeys } from "./policies.js";
+import { readJsonCapped } from "./upstream-body.js";
 
 const EMPTY_ARGUMENTS = Object.freeze({
   type: "object",
@@ -34,7 +35,9 @@ export function createToolRegistry(config, fetchImpl = fetch) {
         if (!response.ok) {
           throw new AgentError(502, "TOOL_UPSTREAM_ERROR", "Configured Ollama service returned an error.");
         }
-        const body = await response.json();
+        // Capped read: a stuck model service must not be able to fill memory
+        // with a model list that is then rejected as invalid anyway.
+        const body = await readJsonCapped(response);
         if (!isRecord(body) || !Array.isArray(body.models)) {
           throw new AgentError(502, "TOOL_UPSTREAM_INVALID", "Configured Ollama service returned an invalid model list.");
         }
@@ -56,7 +59,7 @@ export function createToolRegistry(config, fetchImpl = fetch) {
         .filter((tool) => allowedIds.includes(tool.id) && tool.allowedClients.includes(clientId))
         .map(publicDefinition);
     },
-    async invoke(toolId, { clientId, arguments: args, confirmed, allowedIds }) {
+    async invoke(toolId, { clientId, arguments: args, confirmed, allowedIds, signal }) {
       const tool = definitions.get(toolId);
       if (!tool) {
         throw new AgentError(404, "TOOL_NOT_FOUND", "Tool is not registered.");
@@ -72,6 +75,15 @@ export function createToolRegistry(config, fetchImpl = fetch) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(new Error("Tool timed out.")), tool.timeoutMs);
       timeout.unref?.();
+
+      // A cancelled request must reach the tool's own fetch, not just the API's
+      // bookkeeping, or "cancel" would only stop the reply.
+      const forwardCancel = () => controller.abort(signal?.reason ?? new Error("Request cancelled."));
+      if (signal) {
+        if (signal.aborted) forwardCancel();
+        else signal.addEventListener("abort", forwardCancel, { once: true });
+      }
+
       try {
         const result = await tool.handler({ signal: controller.signal });
         if (!isRecord(result)) {
@@ -82,6 +94,11 @@ export function createToolRegistry(config, fetchImpl = fetch) {
         }
         return result;
       } catch (error) {
+        if (signal?.aborted) {
+          // The API answers a cancelled tool with a 200 "cancelled" body before
+          // this error is rendered, so the status is internal only.
+          throw new AgentError(499, "REQUEST_CANCELLED", "The request was cancelled.");
+        }
         if (controller.signal.aborted) {
           throw new AgentError(504, "TOOL_TIMEOUT", "Tool execution exceeded its configured timeout.");
         }
@@ -89,6 +106,7 @@ export function createToolRegistry(config, fetchImpl = fetch) {
         throw new AgentError(502, "TOOL_FAILED", "Tool execution failed.");
       } finally {
         clearTimeout(timeout);
+        signal?.removeEventListener("abort", forwardCancel);
       }
     },
   };

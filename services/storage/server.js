@@ -57,7 +57,7 @@ async function ensureFiles() {
 
   for (const [file, initial] of [
     [CONVERSATIONS_FILE, { version: 1, conversations: [] }],
-    [MEMORY_FILE, { version: 1, memories: [] }],
+    [MEMORY_FILE, { version: 1, revision: 0, memories: [] }],
   ]) {
     try {
       await readFile(file, "utf8");
@@ -109,6 +109,37 @@ async function readBody(req) {
   }
 }
 
+// A record accepted by the whole-store PUT must be a usable conversation, not
+// just an object. Legacy records may omit mood/timestamps (the read path
+// normalises those), but id, title and messages are required.
+function validateConversationRecord(conversation) {
+  if (
+    !conversation ||
+    typeof conversation !== "object" ||
+    Array.isArray(conversation) ||
+    !validateConversationId(conversation.id) ||
+    typeof conversation.title !== "string" ||
+    conversation.title.trim().length === 0 ||
+    conversation.title.length > 120 ||
+    !validateConversationMessages(conversation.messages) ||
+    (conversation.mood !== undefined && !CONVERSATION_MOODS.has(conversation.mood))
+  ) {
+    return false;
+  }
+
+  for (const field of ["createdAt", "updatedAt"]) {
+    if (
+      conversation[field] !== undefined &&
+      (typeof conversation[field] !== "string" ||
+        Number.isNaN(Date.parse(conversation[field])))
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 function validateConversationStore(body) {
   return (
     body &&
@@ -116,12 +147,7 @@ function validateConversationStore(body) {
     !Array.isArray(body) &&
     body.version === 1 &&
     Array.isArray(body.conversations) &&
-    body.conversations.every(
-      (conversation) =>
-        conversation &&
-        typeof conversation === "object" &&
-        !Array.isArray(conversation),
-    )
+    body.conversations.every(validateConversationRecord)
   );
 }
 
@@ -592,7 +618,11 @@ const server = http.createServer(async (req, res) => {
         return send(
           res,
           400,
-          { error: "Expected { version: 1, conversations: [...] }." },
+          {
+            error:
+              "Expected { version: 1, conversations: [...] } where every record has an id, " +
+              "a non-empty title and a valid messages array (mood and timestamps are optional for legacy records).",
+          },
           origin,
         );
       }
@@ -621,7 +651,19 @@ const server = http.createServer(async (req, res) => {
 
     // New persistent-memory endpoints
     if (req.method === "GET" && url.pathname === "/api/memories") {
-      return send(res, 200, await readStore(MEMORY_FILE), origin);
+      const store = await readStore(MEMORY_FILE);
+
+      return send(
+        res,
+        200,
+        {
+          version: store.version,
+          // Older files predate the field; they are revision 0 by definition.
+          revision: Number.isSafeInteger(store.revision) ? store.revision : 0,
+          memories: store.memories,
+        },
+        origin,
+      );
     }
 
     if (req.method === "PUT" && url.pathname === "/api/memories") {
@@ -633,32 +675,82 @@ const server = http.createServer(async (req, res) => {
           400,
           {
             error:
-              "Expected { version: 1, memories: [{ id, content, createdAt }] }. " +
+              "Expected { version: 1, expectedRevision, memories: [{ id, content, createdAt }] }. " +
               `Maximum ${MAX_MEMORIES} memories; each content must be 1–${MAX_MEMORY_LENGTH} characters.`,
           },
           origin,
         );
       }
 
-      const operation = memorySaveQueue.then(() =>
-        atomicSave(MEMORY_FILE, body, "memory"),
-      );
+      // Compare-and-swap: the client sends the revision it read, and a write that
+      // does not match is refused instead of silently replacing newer memories
+      // saved by another window.
+      if (
+        !Number.isSafeInteger(body.expectedRevision) ||
+        body.expectedRevision < 0
+      ) {
+        return send(
+          res,
+          400,
+          {
+            error: "expectedRevision must be a non-negative integer.",
+            code: "MEMORY_REVISION_REQUIRED",
+          },
+          origin,
+        );
+      }
+
+      const operation = memorySaveQueue.then(async () => {
+        const current = await readStore(MEMORY_FILE);
+        const currentRevision = Number.isSafeInteger(current.revision)
+          ? current.revision
+          : 0;
+
+        if (currentRevision !== body.expectedRevision) {
+          throw Object.assign(
+            new Error("Memory store changed since it was read."),
+            { status: 409, code: "MEMORY_REVISION_CONFLICT" },
+          );
+        }
+
+        const next = {
+          version: 1,
+          revision: currentRevision + 1,
+          memories: body.memories,
+        };
+
+        await atomicSave(MEMORY_FILE, next, "memory");
+        return next.revision;
+      });
 
       memorySaveQueue = operation.catch(() => {});
-      await operation;
+      const revision = await operation;
 
-      return send(res, 200, { status: "saved" }, origin);
+      return send(res, 200, { status: "saved", revision }, origin);
     }
 
     return send(res, 404, { error: "Not found." }, origin);
   } catch (error) {
-    console.error("Storage server error:", error);
+    const status = error.status ?? 500;
+
+    // Log the shape, not the payload. A raw error object carries absolute paths,
+    // environment details and stack frames from this machine into the service log.
+    console.error(JSON.stringify({
+      event: "storage-error",
+      status,
+      code: error.code ?? null,
+    }));
 
     return send(
       res,
-      error.status ?? 500,
+      status,
       {
-        error: error.status ? error.message : "Storage operation failed.",
+        // Internal failures get a fixed message; only deliberate client errors
+        // (4xx) may echo their own text back.
+        error:
+          status < 500 && typeof error.message === "string"
+            ? error.message
+            : "Storage operation failed.",
         ...(error.code ? { code: error.code } : {}),
       },
       origin,

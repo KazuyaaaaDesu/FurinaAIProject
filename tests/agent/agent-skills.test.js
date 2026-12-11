@@ -334,7 +334,7 @@ test("parallel conversations receive independent automatically selected skills",
   assert.doesNotMatch(tablePrompt, /Use visible evidence/);
 });
 
-test("manual skill activation merges automatic resource selection without changing session state", async (t) => {
+test("session activation merges automatic resource selection and is reported as automatic", async (t) => {
   const finalPrompts = [];
   const { config, agent } = await setupAgent(t, selectorFetchFactory(finalPrompts));
   agent.skills.activate(
@@ -350,7 +350,7 @@ test("manual skill activation merges automatic resource selection without changi
   assert.deepEqual(result.skillTrace.selected.map(({ id, automatic }) => ({
     id,
     automatic,
-  })), [{ id: "image-review", automatic: false }]);
+  })), [{ id: "image-review", automatic: true }]);
   assert.deepEqual(result.skillTrace.loadedResources, [{
     skillId: "image-review",
     path: "references/visual-guide.md",
