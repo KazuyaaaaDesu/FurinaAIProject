@@ -397,15 +397,20 @@ export default function VRMViewer({
     };
 
     const handleHostMessage = (event: MessageEvent) => {
-      let data: any = event.data;
-      if (typeof data === "string") {
+      // The host posts JSON strings (or structured objects); both are untrusted
+      // input, so the shape is checked before any field is read.
+      let parsed: unknown = event.data;
+      if (typeof parsed === "string") {
         try {
-          data = JSON.parse(data);
+          parsed = JSON.parse(parsed);
         } catch {
           return;
         }
       }
-      if (!data || data.type !== "mouse-move") return;
+      if (!parsed || typeof parsed !== "object") return;
+      const data = parsed as { type?: unknown; x?: unknown; y?: unknown };
+      if (data.type !== "mouse-move") return;
+      if (typeof data.x !== "number" || typeof data.y !== "number") return;
       if (!vrm) return;
 
       const width = renderer.domElement.clientWidth || renderer.domElement.width;
@@ -442,7 +447,7 @@ export default function VRMViewer({
     // WebView2/WPF can route double-clicks on the WebGL canvas differently
     // from clicks on the PNG and Live2D renderers. Handle the toolbar gesture
     // directly on the 3D canvas so it works in every display mode.
-    const handleCanvasDoubleClick = (_event: MouseEvent) => {
+    const handleCanvasDoubleClick = () => {
       window.chrome?.webview?.postMessage(
         JSON.stringify({ type: "open-control-menu" }),
       );
