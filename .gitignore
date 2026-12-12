@@ -89,3 +89,5 @@ omnivoice/hf-cache/
 omnivoice/pip-cache/
 omnivoice/tmp/
 data/conversations.json
+
+data/memory.pre-vault-*.json

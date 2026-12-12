@@ -37,7 +37,7 @@ test("WPF memory service failure keeps chat available and reports a warning", as
     skills,
     fetchImpl: async (url) => {
       calls.push(url);
-      if (url === `${config.storageUrl}/api/memories`) return new Response("unavailable", { status: 503 });
+      if (url === `${config.storageUrl}/api/memory/notes`) return new Response("unavailable", { status: 503 });
       if (url === `${config.ollamaUrl}/api/chat`) return ollamaResponse();
       throw new Error(`Unexpected outbound URL: ${url}`);
     },
@@ -47,7 +47,7 @@ test("WPF memory service failure keeps chat available and reports a warning", as
   assert.equal(result.message.content, "A local reply.");
   assert.deepEqual(result.warnings, ["MEMORY_UNAVAILABLE"]);
   assert.deepEqual(calls, [
-    `${config.storageUrl}/api/memories`,
+    `${config.storageUrl}/api/memory/notes`,
     `${config.ollamaUrl}/api/chat`,
   ]);
 });

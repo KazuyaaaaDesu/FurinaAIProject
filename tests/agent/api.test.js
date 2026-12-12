@@ -21,6 +21,12 @@ function mockFetchFactory({ onOllamaRequest, ollamaResponse } = {}) {
         headers: { "Content-Type": "application/json" },
       });
     }
+    if (url === `${config.storageUrl}/api/memory/notes`) {
+      return new Response(JSON.stringify({ version: 1, revision: 0, notes: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     if (url === `${config.ollamaUrl}/api/tags`) {
       return new Response(JSON.stringify({ models: [{ name: "llama3.1:latest" }] }), { status: 200 });
     }
@@ -254,6 +260,9 @@ test("SSE upstream failures emit one structured terminal error", async (t) => {
   const base = await withServer(t, async (url, options = {}) => {
     if (url === `${config.storageUrl}/api/memories`) {
       return new Response(JSON.stringify({ version: 1, memories: [] }), { status: 200 });
+    }
+    if (url === `${config.storageUrl}/api/memory/notes`) {
+      return new Response(JSON.stringify({ version: 1, revision: 0, notes: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
     }
     if (url === `${config.ollamaUrl}/api/chat`) {
       return new Response("unavailable", { status: 503 });

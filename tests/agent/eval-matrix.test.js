@@ -75,6 +75,26 @@ function makeFetch(config, { selectSkills = [] } = {}) {
   let finalPrompt = "";
 
   const impl = async (url, options = {}) => {
+    if (url === `${config.storageUrl}/api/memory/notes`) {
+      calls.storage += 1;
+      return jsonResponse({
+        version: 1,
+        revision: 0,
+        notes: [{
+          id: "memory-1",
+          content: MEMORY_TEXT,
+          createdAt: "2025-01-01T00:00:00.000Z",
+          updatedAt: "2025-01-01T00:00:00.000Z",
+          revision: 0,
+          type: "fact",
+          tags: [],
+          links: [],
+          confidence: "high",
+          source: "",
+        }],
+      });
+    }
+
     if (url === `${config.storageUrl}/api/memories`) {
       calls.storage += 1;
       return jsonResponse({

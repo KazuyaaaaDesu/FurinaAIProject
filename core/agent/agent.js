@@ -11,6 +11,7 @@ import {
   readJsonCapped,
 } from "./upstream-body.js";
 import { neutraliseDelimiters, untrustedBlock } from "./untrusted-text.js";
+import { loadVaultNotes, selectVaultNotes } from "./memory-vault.js";
 
 export class LumiAgent {
   constructor({ config, projectRoot, skills, fetchImpl = fetch }) {
@@ -37,13 +38,21 @@ export class LumiAgent {
     const policy = getClientPolicy(this.config, request.clientId, request.channel);
     const history = selectHistory(request.history, policy.historyLimit);
     const memories = await this.#loadMemories(request.clientId, policy, signal);
-    const selectedMemories = selectMemories(
-      memories.items,
-      policy.memoryMode,
-      history,
-      request.message.text,
-      policy,
-    );
+    const selectedMemories = this.#usesVault(policy)
+      ? selectVaultNotes(
+        memories.items,
+        policy.memoryMode,
+        history,
+        request.message.text,
+        policy,
+      )
+      : selectMemories(
+        memories.items,
+        policy.memoryMode,
+        history,
+        request.message.text,
+        policy,
+      );
     const activeSkills = this.skills.activeFor(
       request.clientId,
       request.sessionId,
@@ -370,8 +379,30 @@ export class LumiAgent {
     }
   }
 
+  // The vault is opt-in per client: a client keeps the legacy store until its
+  // policy says otherwise, so migration stays reversible.
+  #usesVault(policy) {
+    return Boolean(this.config.memoryVault?.enabled) && policy.memorySource === "vault";
+  }
+
   async #loadMemories(clientId, policy, signal) {
     if (policy.memoryMode === "none") return { items: [], warnings: [] };
+    if (this.#usesVault(policy)) {
+      try {
+        const vault = await loadVaultNotes({
+          fetchImpl: this.fetch,
+          config: this.config,
+          signal,
+        });
+        return { items: vault.notes, warnings: vault.warnings };
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        if (clientId === "wpf" && policy.memoryFailure === "warn-empty") {
+          return { items: [], warnings: ["MEMORY_UNAVAILABLE"] };
+        }
+        throw error;
+      }
+    }
     try {
       const response = await this.fetch(`${this.config.storageUrl}/api/memories`, {
         signal: AbortSignal.any([
@@ -616,7 +647,12 @@ function renderMemoryPrompt(memories, settings) {
   };
   const entries = memories.map((memory, index) => {
     const body = untrustedBlock("memory-entry", memory.content);
-    return prompt.format === "numbered" ? `${index + 1}. ${body}` : `- ${body}`;
+    // Vault notes carry provenance; legacy entries do not, and must render
+    // exactly as before. A low-confidence note is explicitly unverified context.
+    const label = memory.type
+      ? `[${memory.type}; ${memory.confidence}${memory.confidence === "low" ? "; unverified" : ""}] `
+      : "";
+    return prompt.format === "numbered" ? `${index + 1}. ${label}${body}` : `- ${label}${body}`;
   });
   return [
     prompt.heading,

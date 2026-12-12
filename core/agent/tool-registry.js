@@ -10,6 +10,11 @@ const MAX_ARCANATEX_MESSAGE_CHARS = 500;
 // result would be refused instead of trimmed down to what the tool may return.
 const MAX_ARCANATEX_RESPONSE_BYTES = 64 * 1024;
 
+const MAX_MEMORY_SEARCH_LIMIT = 20;
+const MEMORY_NOTE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const MEMORY_NOTE_TYPES = new Set(["fact", "decision", "lesson", "procedure"]);
+const MEMORY_CONFIDENCE_LEVELS = new Set(["high", "medium", "low"]);
+
 function isPathInside(child, parent) {
   const base = path.resolve(parent);
   const target = path.resolve(child);
@@ -192,6 +197,249 @@ export function createToolRegistry(config, fetchImpl = fetch) {
         return result;
       },
     }],
+    ["memory.search", {
+      id: "memory.search",
+      description: "Search the local memory vault and return ranked note summaries. Read-only.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          limit: { type: "integer" },
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+      readOnly: true,
+      allowedClients: ["react", "wpf"],
+      timeoutMs: 10_000,
+      maxOutputBytes: 4096,
+      confirmationRequired: false,
+      handler: async ({ signal, arguments: args }) => {
+        const query = args.query;
+        if (typeof query !== "string" || query.trim().length === 0 || query.length > 200) {
+          throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", "query must be a string of 1-200 characters.");
+        }
+        const limit = args.limit === undefined ? 5 : args.limit;
+        if (!Number.isInteger(limit) || limit < 1 || limit > MAX_MEMORY_SEARCH_LIMIT) {
+          throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", `limit must be an integer from 1 to ${MAX_MEMORY_SEARCH_LIMIT}.`);
+        }
+
+        const response = await fetchImpl(
+          `${config.storageUrl}/api/memory/search?q=${encodeURIComponent(query.trim())}&limit=${limit}`,
+          { signal },
+        );
+        if (!response.ok) {
+          throw new AgentError(502, "MEMORY_UNAVAILABLE", "The configured local memory service returned an error.");
+        }
+
+        const body = await readJsonCapped(response, 16 * 1024);
+        if (!isRecord(body) || !Array.isArray(body.results)) {
+          throw new AgentError(502, "MEMORY_RESPONSE_INVALID", "The local memory service returned an invalid search result.");
+        }
+
+        return {
+          revision: Number.isSafeInteger(body.revision) ? body.revision : 0,
+          results: body.results.slice(0, limit).map((entry) => {
+            const result = isRecord(entry) ? entry : {};
+            return {
+              id: typeof result.id === "string" ? result.id.slice(0, 100) : "",
+              score: Number.isSafeInteger(result.score) ? result.score : 0,
+              type: typeof result.type === "string" ? result.type.slice(0, 20) : "fact",
+              confidence: typeof result.confidence === "string" ? result.confidence.slice(0, 10) : "medium",
+              tags: Array.isArray(result.tags)
+                ? result.tags.filter((tag) => typeof tag === "string").slice(0, 12).map((tag) => tag.slice(0, 40))
+                : [],
+              snippet: typeof result.snippet === "string" ? result.snippet.slice(0, 200) : "",
+            };
+          }),
+        };
+      },
+    }],
+    ["memory.get", {
+      id: "memory.get",
+      description: "Read one note from the local memory vault by id. Read-only.",
+      inputSchema: {
+        type: "object",
+        properties: { id: { type: "string" } },
+        required: ["id"],
+        additionalProperties: false,
+      },
+      readOnly: true,
+      allowedClients: ["react", "wpf"],
+      timeoutMs: 10_000,
+      maxOutputBytes: 4096,
+      confirmationRequired: false,
+      handler: async ({ signal, arguments: args }) => {
+        // The id becomes a URL path segment, so it is validated here rather than
+        // trusted to encodeURIComponent alone.
+        if (typeof args.id !== "string" || !MEMORY_NOTE_ID_PATTERN.test(args.id)) {
+          throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", "id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$.");
+        }
+
+        const response = await fetchImpl(
+          `${config.storageUrl}/api/memory/notes/${encodeURIComponent(args.id)}`,
+          { signal },
+        );
+        if (response.status === 404) {
+          throw new AgentError(404, "NOTE_NOT_FOUND", "No memory note with that id.");
+        }
+        if (!response.ok) {
+          throw new AgentError(502, "MEMORY_UNAVAILABLE", "The configured local memory service returned an error.");
+        }
+
+        const body = await readJsonCapped(response, 16 * 1024);
+        if (!isRecord(body) || !isRecord(body.note) || typeof body.note.content !== "string") {
+          throw new AgentError(502, "MEMORY_RESPONSE_INVALID", "The local memory service returned an invalid note.");
+        }
+
+        const note = body.note;
+        return {
+          revision: Number.isSafeInteger(body.revision) ? body.revision : 0,
+          note: {
+            id: typeof note.id === "string" ? note.id.slice(0, 100) : "",
+            content: note.content.slice(0, 1000),
+            type: typeof note.type === "string" ? note.type.slice(0, 20) : "fact",
+            confidence: typeof note.confidence === "string" ? note.confidence.slice(0, 10) : "medium",
+            tags: Array.isArray(note.tags)
+              ? note.tags.filter((tag) => typeof tag === "string").slice(0, 12).map((tag) => tag.slice(0, 40))
+              : [],
+            revision: Number.isSafeInteger(note.revision) ? note.revision : 0,
+            updatedAt: typeof note.updatedAt === "string" ? note.updatedAt.slice(0, 40) : "",
+          },
+        };
+      },
+    }],
+    ["memory.maintain", {
+      id: "memory.maintain",
+      description: "Report broken links, orphans, duplicates and stale notes in the local memory vault. Read-only; it never repairs anything.",
+      inputSchema: EMPTY_ARGUMENTS,
+      readOnly: true,
+      allowedClients: ["react", "wpf"],
+      timeoutMs: 10_000,
+      maxOutputBytes: 8192,
+      confirmationRequired: false,
+      handler: async ({ signal }) => {
+        const response = await fetchImpl(`${config.storageUrl}/api/memory/maintenance`, { signal });
+        if (!response.ok) {
+          throw new AgentError(502, "MEMORY_UNAVAILABLE", "The configured local memory service returned an error.");
+        }
+
+        const body = await readJsonCapped(response, 32 * 1024);
+        if (!isRecord(body) || !isRecord(body.report)) {
+          throw new AgentError(502, "MEMORY_RESPONSE_INVALID", "The local memory service returned an invalid report.");
+        }
+
+        const report = body.report;
+        const ids = (value) => (Array.isArray(value) ? value : [])
+          .slice(0, 50)
+          .map((entry) => (typeof entry === "string" ? entry.slice(0, 100) : null))
+          .filter(Boolean);
+
+        return {
+          revision: Number.isSafeInteger(body.revision) ? body.revision : 0,
+          noteCount: Number.isSafeInteger(report.noteCount) ? report.noteCount : 0,
+          ok: report.ok === true,
+          brokenLinks: (Array.isArray(report.brokenLinks) ? report.brokenLinks : [])
+            .slice(0, 50)
+            .map((entry) => ({
+              id: typeof entry?.id === "string" ? entry.id.slice(0, 100) : "",
+              link: typeof entry?.link === "string" ? entry.link.slice(0, 100) : "",
+            })),
+          orphans: ids(report.orphans),
+          duplicates: (Array.isArray(report.duplicates) ? report.duplicates : []).slice(0, 20).map(ids),
+          stale: (Array.isArray(report.stale) ? report.stale : []).slice(0, 50).map((entry) => ({
+            id: typeof entry?.id === "string" ? entry.id.slice(0, 100) : "",
+            confidence: typeof entry?.confidence === "string" ? entry.confidence.slice(0, 10) : "medium",
+          })),
+        };
+      },
+    }],
+    ["memory.propose_write", {
+      id: "memory.propose_write",
+      description: "Propose a new memory note. Requires explicit user confirmation before it is written to the local vault.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          content: { type: "string" },
+          type: { type: "string" },
+          tags: { type: "array" },
+          links: { type: "array" },
+          confidence: { type: "string" },
+        },
+        required: ["content"],
+        additionalProperties: false,
+      },
+      readOnly: false,
+      allowedClients: ["react", "wpf"],
+      timeoutMs: 15_000,
+      maxOutputBytes: 4096,
+      confirmationRequired: true,
+      handler: async ({ signal, arguments: args }) => {
+        const note = {};
+        if (typeof args.content !== "string" || args.content.trim().length === 0 || args.content.length > 1000) {
+          throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", "content must be a string of 1-1000 characters.");
+        }
+        note.content = args.content;
+        if (args.type !== undefined) {
+          if (!MEMORY_NOTE_TYPES.has(args.type)) {
+            throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", `type must be one of ${[...MEMORY_NOTE_TYPES].join(", ")}.`);
+          }
+          note.type = args.type;
+        }
+        if (args.confidence !== undefined) {
+          if (!MEMORY_CONFIDENCE_LEVELS.has(args.confidence)) {
+            throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", `confidence must be one of ${[...MEMORY_CONFIDENCE_LEVELS].join(", ")}.`);
+          }
+          note.confidence = args.confidence;
+        }
+        for (const key of ["tags", "links"]) {
+          if (args[key] === undefined) continue;
+          if (!Array.isArray(args[key]) || args[key].some((value) => typeof value !== "string")) {
+            throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", `${key} must be an array of strings.`);
+          }
+          note[key] = args[key];
+        }
+
+        // Read the store revision first: the write is a compare-and-swap, so a
+        // note saved between the confirmation and this call is a visible
+        // conflict rather than a silent overwrite.
+        const current = await fetchImpl(`${config.storageUrl}/api/memory/notes`, { signal });
+        if (!current.ok) {
+          throw new AgentError(502, "MEMORY_UNAVAILABLE", "The configured local memory service returned an error.");
+        }
+        const store = await readJsonCapped(current, 16 * 1024);
+        if (!isRecord(store) || !Number.isSafeInteger(store.revision)) {
+          throw new AgentError(502, "MEMORY_RESPONSE_INVALID", "The local memory service returned an invalid note store.");
+        }
+
+        const response = await fetchImpl(`${config.storageUrl}/api/memory/notes`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ expectedRevision: store.revision, note }),
+          signal,
+        });
+
+        if (response.status === 409) {
+          throw new AgentError(409, "MEMORY_WRITE_CONFLICT", "The memory vault changed while the write was prepared. Ask again.");
+        }
+        if (response.status !== 201 && response.status !== 200) {
+          throw new AgentError(502, "MEMORY_WRITE_FAILED", "The local memory service refused the write.");
+        }
+
+        const saved = await readJsonCapped(response, 16 * 1024);
+        if (!isRecord(saved) || !isRecord(saved.note)) {
+          throw new AgentError(502, "MEMORY_RESPONSE_INVALID", "The local memory service returned an invalid note.");
+        }
+
+        return {
+          status: "created",
+          id: typeof saved.note.id === "string" ? saved.note.id.slice(0, 100) : "",
+          type: typeof saved.note.type === "string" ? saved.note.type.slice(0, 20) : "fact",
+          confidence: typeof saved.note.confidence === "string" ? saved.note.confidence.slice(0, 10) : "medium",
+          revision: Number.isSafeInteger(saved.revision) ? saved.revision : 0,
+        };
+      },
+    }],
   ]);
 
   return {
@@ -208,7 +456,14 @@ export function createToolRegistry(config, fetchImpl = fetch) {
       if (!tool) {
         throw new AgentError(404, "TOOL_NOT_FOUND", "Tool is not registered.");
       }
-      if (!tool.readOnly || !tool.allowedClients.includes(clientId) || !allowedIds.includes(toolId)) {
+      // A write tool is only reachable when it demands confirmation; anything
+      // else that is not read-only stays forbidden, so no unconfirmed mutation
+      // can be invoked through this gate.
+      if (
+        (!tool.readOnly && tool.confirmationRequired !== true) ||
+        !tool.allowedClients.includes(clientId) ||
+        !allowedIds.includes(toolId)
+      ) {
         throw new AgentError(403, "TOOL_FORBIDDEN", "Tool is not allowed for this client.");
       }
       validateArguments(tool.inputSchema, args);

@@ -164,8 +164,16 @@ test("tool discovery exposes only explicitly registered read-only handlers", () 
     "agent.get_status",
     "ollama.list_models",
     "arcanatex.compile_check",
+    "memory.search",
+    "memory.get",
+    "memory.maintain",
+    "memory.propose_write",
   ]);
-  assert.ok(discovered.every((tool) => tool.readOnly === true));
+  // Discovery may expose a write tool only when it demands confirmation; every
+  // other tool must be read-only.
+  assert.ok(discovered.every(
+    (tool) => tool.readOnly === true || tool.confirmationRequired === true,
+  ));
   assert.ok(discovered.every((tool) => !("handler" in tool)));
   assert.ok(!discovered.some((tool) => /shell|terminal|filesystem|command/i.test(tool.id)));
 });

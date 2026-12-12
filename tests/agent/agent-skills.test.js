@@ -496,6 +496,12 @@ test("React, WPF, and Discord use the same automatic skill-selection core", asyn
     if (url === `${baseConfig.storageUrl}/api/memories`) {
       return new Response(JSON.stringify({ version: 1, memories: [] }), { status: 200 });
     }
+    if (url === `${baseConfig.storageUrl}/api/memory/notes`) {
+      return new Response(JSON.stringify({ version: 1, revision: 0, notes: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     return selectorFetchFactory(finalPrompts)(url, options);
   });
   config.clientPolicies.react.allowedSkillIds = ["image-review", "table-analysis"];
