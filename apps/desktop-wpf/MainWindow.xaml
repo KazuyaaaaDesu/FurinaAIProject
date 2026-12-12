@@ -294,6 +294,32 @@
                                 BorderThickness="0,1,0,0"
                                 Padding="14">
                             <StackPanel>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="Skill"
+                                               Foreground="#9B8AAB"
+                                               FontSize="11"
+                                               VerticalAlignment="Center"
+                                               Margin="0,0,8,0"/>
+                                    <ComboBox x:Name="SkillSelector"
+                                              Grid.Column="1"
+                                              MinWidth="160"
+                                              MaxWidth="240"
+                                              FontSize="11"
+                                              HorizontalAlignment="Left"
+                                              SelectionChanged="SkillSelector_SelectionChanged"
+                                              ToolTip="Automatic lets Lumi choose a skill for each message."/>
+                                    <TextBlock x:Name="ActiveSkillStatus"
+                                               Grid.Column="2"
+                                               Foreground="#82728F"
+                                               FontSize="10"
+                                               VerticalAlignment="Center"
+                                               Margin="10,0,0,0"/>
+                                </Grid>
                                 <TextBox x:Name="MessageInput"
                                          Style="{StaticResource RoundInput}"
                                          MinHeight="52"

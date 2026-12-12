@@ -29,7 +29,35 @@ function ollamaResponse() {
   })}\n`, { status: 200 });
 }
 
-test("WPF memory service failure keeps chat available and reports a warning", async () => {
+test("every client fails visibly when the memory service is unavailable", async () => {
+  for (const clientId of ["react", "wpf", "discord"]) {
+    let ollamaCalled = false;
+    const agent = new LumiAgent({
+      config,
+      projectRoot: ROOT,
+      skills,
+      fetchImpl: async (url) => {
+        if (url === `${config.storageUrl}/api/memory/notes`) {
+          return new Response("unavailable", { status: 503 });
+        }
+        if (url === `${config.ollamaUrl}/api/chat`) {
+          ollamaCalled = true;
+          return ollamaResponse();
+        }
+        throw new Error(`Unexpected outbound URL: ${url}`);
+      },
+    });
+
+    await assert.rejects(
+      agent.chat(request(clientId)),
+      (error) => error instanceof AgentError && error.code === "MEMORY_UNAVAILABLE",
+      `${clientId} must fail instead of answering without memory`,
+    );
+    assert.equal(ollamaCalled, false, `${clientId} must not call the model`);
+  }
+});
+
+test("Discord reads the shared vault like every other client", async () => {
   const calls = [];
   const agent = new LumiAgent({
     config,
@@ -37,52 +65,27 @@ test("WPF memory service failure keeps chat available and reports a warning", as
     skills,
     fetchImpl: async (url) => {
       calls.push(url);
-      if (url === `${config.storageUrl}/api/memory/notes`) return new Response("unavailable", { status: 503 });
-      if (url === `${config.ollamaUrl}/api/chat`) return ollamaResponse();
-      throw new Error(`Unexpected outbound URL: ${url}`);
-    },
-  });
-
-  const result = await agent.chat(request("wpf"));
-  assert.equal(result.message.content, "A local reply.");
-  assert.deepEqual(result.warnings, ["MEMORY_UNAVAILABLE"]);
-  assert.deepEqual(calls, [
-    `${config.storageUrl}/api/memory/notes`,
-    `${config.ollamaUrl}/api/chat`,
-  ]);
-});
-
-test("React memory service failure remains explicit and blocks model invocation", async () => {
-  let ollamaCalled = false;
-  const agent = new LumiAgent({
-    config,
-    projectRoot: ROOT,
-    skills,
-    fetchImpl: async (url) => {
-      if (url === `${config.storageUrl}/api/memories`) return new Response("unavailable", { status: 503 });
-      if (url === `${config.ollamaUrl}/api/chat`) {
-        ollamaCalled = true;
-        return ollamaResponse();
+      if (url === `${config.storageUrl}/api/memory/notes`) {
+        return new Response(JSON.stringify({
+          version: 1,
+          revision: 0,
+          notes: [{
+            id: "tea",
+            content: "Prefers jasmine tea.",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+            revision: 0,
+            type: "fact",
+            tags: ["tea"],
+            links: [],
+            confidence: "high",
+            source: "",
+          }],
+        }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
       }
-      throw new Error(`Unexpected outbound URL: ${url}`);
-    },
-  });
-
-  await assert.rejects(
-    agent.chat(request("react")),
-    (error) => error instanceof AgentError && error.code === "MEMORY_UNAVAILABLE",
-  );
-  assert.equal(ollamaCalled, false);
-});
-
-test("Discord chat does not call the shared memory service", async () => {
-  const calls = [];
-  const agent = new LumiAgent({
-    config,
-    projectRoot: ROOT,
-    skills,
-    fetchImpl: async (url) => {
-      calls.push(url);
       if (url === `${config.ollamaUrl}/api/chat`) return ollamaResponse();
       throw new Error(`Unexpected outbound URL: ${url}`);
     },
@@ -90,5 +93,8 @@ test("Discord chat does not call the shared memory service", async () => {
 
   const result = await agent.chat(request("discord"));
   assert.equal(result.message.content, "A local reply.");
-  assert.deepEqual(calls, [`${config.ollamaUrl}/api/chat`]);
+  assert.deepEqual(calls, [
+    `${config.storageUrl}/api/memory/notes`,
+    `${config.ollamaUrl}/api/chat`,
+  ]);
 });

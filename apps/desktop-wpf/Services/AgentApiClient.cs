@@ -30,6 +30,52 @@ public sealed class AgentApiClient
         return response.IsSuccessStatusCode;
     }
 
+    public async Task<IReadOnlyList<AgentSkillInfo>> GetSkillsAsync(
+        string clientId,
+        CancellationToken cancellationToken = default)
+    {
+        using var response = await Http.GetAsync(
+            new Uri(
+                BaseUri,
+                $"api/v1/skills?clientId={Uri.EscapeDataString(clientId)}"),
+            cancellationToken);
+        if (!response.IsSuccessStatusCode)
+            throw await CreateApiExceptionAsync(response, cancellationToken);
+
+        await using var stream =
+            await response.Content.ReadAsStreamAsync(cancellationToken);
+        using var document = await JsonDocument.ParseAsync(
+            stream,
+            cancellationToken: cancellationToken);
+        var root = document.RootElement;
+        if (!root.TryGetProperty("skills", out var skills) ||
+            skills.ValueKind != JsonValueKind.Array)
+        {
+            throw new InvalidDataException(
+                "The Lumi agent API returned an invalid skill list.");
+        }
+
+        var result = new List<AgentSkillInfo>();
+        foreach (var item in skills.EnumerateArray())
+        {
+            if (!item.TryGetProperty("id", out var id) ||
+                id.ValueKind != JsonValueKind.String)
+                continue;
+            var skillId = id.GetString();
+            if (string.IsNullOrWhiteSpace(skillId))
+                continue;
+            var name = item.TryGetProperty("name", out var nameElement) &&
+                       nameElement.ValueKind == JsonValueKind.String
+                ? nameElement.GetString()
+                : skillId;
+            result.Add(new AgentSkillInfo(
+                skillId!,
+                string.IsNullOrWhiteSpace(name) ? skillId! : name!));
+        }
+
+        return result;
+    }
+
     public async Task<string> ChatAsync(
         string clientId,
         string channel,
@@ -39,7 +85,8 @@ public sealed class AgentApiClient
         string text,
         string? imageBase64 = null,
         CancellationToken cancellationToken = default,
-        AgentConversationContext? conversationContext = null)
+        AgentConversationContext? conversationContext = null,
+        string? manualSkillId = null)
     {
         using var request = CreateRequest(
             "chat",
@@ -50,7 +97,8 @@ public sealed class AgentApiClient
             history,
             text,
             imageBase64,
-            conversationContext);
+            conversationContext,
+            manualSkillId);
         using var response = await Http.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
@@ -89,7 +137,8 @@ public sealed class AgentApiClient
         string? imageBase64,
         Action<string> onDelta,
         CancellationToken cancellationToken = default,
-        AgentConversationContext? conversationContext = null)
+        AgentConversationContext? conversationContext = null,
+        string? manualSkillId = null)
     {
         using var request = CreateRequest(
             "chat/stream",
@@ -100,7 +149,8 @@ public sealed class AgentApiClient
             history,
             text,
             imageBase64,
-            conversationContext);
+            conversationContext,
+            manualSkillId);
         using var response = await Http.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
@@ -231,7 +281,8 @@ public sealed class AgentApiClient
         IEnumerable<AgentChatTurn> history,
         string text,
         string? imageBase64,
-        AgentConversationContext? conversationContext)
+        AgentConversationContext? conversationContext,
+        string? manualSkillId)
     {
         var message = new Dictionary<string, object?>
         {
@@ -260,6 +311,9 @@ public sealed class AgentApiClient
         };
         if (!string.IsNullOrWhiteSpace(conversationId))
             payload["conversationId"] = conversationId;
+        // Null or blank means automatic selection; never send an invented id.
+        if (!string.IsNullOrWhiteSpace(manualSkillId))
+            payload["manualSkillId"] = manualSkillId;
         if (conversationContext is not null)
         {
             var context = new Dictionary<string, object?>
@@ -313,6 +367,8 @@ public sealed class AgentApiClient
 }
 
 public sealed record AgentChatTurn(string Role, string Content);
+
+public sealed record AgentSkillInfo(string Id, string Name);
 
 public sealed record AgentConversationContext(
     string Mood,

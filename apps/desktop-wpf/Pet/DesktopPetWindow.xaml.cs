@@ -67,7 +67,6 @@ public partial class DesktopPetWindow : Window
     private bool _hotkeyRegistered;
     private bool _clickThroughHotkeyRegistered;
     private bool _hiddenForMouseAvoidance;
-    private bool _applyingVisibility;
 
     private static readonly JsonSerializerOptions WebJsonOptions =
         new(JsonSerializerDefaults.Web);
@@ -103,9 +102,6 @@ public partial class DesktopPetWindow : Window
     private double _baseLeft;
     private double _baseTop;
     private bool _basePositionInitialized;
-
-    // Prevents programmatic movement from being treated as a user reposition.
-    private bool _applyingWindowPosition;
 
     public DesktopPetWindow()
     {
@@ -798,9 +794,7 @@ public partial class DesktopPetWindow : Window
             if (inside && IsVisible)
             {
                 _hiddenForMouseAvoidance = true;
-                _applyingVisibility = true;
                 Hide();
-                _applyingVisibility = false;
             }
             else if (!inside && _hiddenForMouseAvoidance)
             {
@@ -817,10 +811,8 @@ public partial class DesktopPetWindow : Window
     {
         if (!_hiddenForMouseAvoidance) return;
         _hiddenForMouseAvoidance = false;
-        _applyingVisibility = true;
         Show();
         Topmost = _settings.AlwaysOnTop;
-        _applyingVisibility = false;
     }
 
     private void SendSettings()
@@ -1034,17 +1026,8 @@ public partial class DesktopPetWindow : Window
         var targetTop = Math.Clamp(
             _baseTop + offsetY, area.Top, maxTop);
 
-        _applyingWindowPosition = true;
-
-        try
-        {
-            Left = targetLeft;
-            Top = targetTop;
-        }
-        finally
-        {
-            _applyingWindowPosition = false;
-        }
+        Left = targetLeft;
+        Top = targetTop;
     }
 
     protected override void OnClosed(EventArgs e)

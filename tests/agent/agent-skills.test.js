@@ -210,6 +210,13 @@ function selectorFetchFactory(
   generationRequests = [],
 ) {
   return async (url, options = {}) => {
+    // Every client now reads the shared vault, so the stub serves it for all.
+    if (url === `${baseConfig.storageUrl}/api/memory/notes`) {
+      return new Response(JSON.stringify({ version: 1, revision: 0, notes: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     if (url !== `${baseConfig.ollamaUrl}/api/chat`) {
       throw new Error(`Unexpected outbound URL: ${url}`);
     }
