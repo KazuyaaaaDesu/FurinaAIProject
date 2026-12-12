@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "tools": [
+    {
+      "id": "storage",
+      "kind": "owned",
+      "version": "repo",
+      "licence": "private",
+      "root": ".",
+      "cwd": ".",
+      "installCommand": ["cmd.exe", "/c", "npm.cmd", "install"],
+      "startCommands": [["node", "services/storage/server.js"]],
+      "healthUrls": ["http://127.0.0.1:4317/api/health"],
+      "networkInstall": true,
+      "healthTimeoutMs": 20000,
+      "allowedClients": ["react", "wpf"]
+    },
+    {
+      "id": "agentApi",
+      "kind": "owned",
+      "version": "repo",
+      "licence": "private",
+      "root": ".",
+      "cwd": ".",
+      "installCommand": ["cmd.exe", "/c", "npm.cmd", "install"],
+      "startCommands": [["node", "services/agent-api/server.js"]],
+      "healthUrls": ["http://127.0.0.1:4319/health"],
+      "networkInstall": true,
+      "healthTimeoutMs": 20000,
+      "allowedClients": ["react", "wpf"]
+    },
+    {
+      "id": "omniVoice",
+      "kind": "owned",
+      "version": "repo",
+      "licence": "private",
+      "root": ".",
+      "cwd": ".",
+      "installCommand": [],
+      "manualInstall": "Create omnivoice\\.venv and install the pinned speech modules; the setup receipt lists what is missing.",
+      "startCommands": [[".\\omnivoice\\.venv\\Scripts\\python.exe", "services\\speech\\omnivoice\\omnivoice_server.py"]],
+      "healthUrls": ["http://127.0.0.1:8765/health"],
+      "networkInstall": false,
+      "healthTimeoutMs": 300000,
+      "allowedClients": ["react", "wpf"]
+    },
+    {
+      "id": "arcanaTeX",
+      "kind": "owned",
+      "version": "1.0.0",
+      "licence": "MIT",
+      "root": "G:\\tools\\arcanatex",
+      "cwd": "G:\\tools\\arcanatex",
+      "installCommand": ["cmd.exe", "/c", "corepack", "pnpm", "install", "--frozen-lockfile"],
+      "startCommands": [["cmd.exe", "/c", "corepack", "pnpm", "turbo", "dev", "--ui=stream"]],
+      "healthUrls": ["http://127.0.0.1:3001/api/health", "http://127.0.0.1:3000"],
+      "networkInstall": true,
+      "healthTimeoutMs": 120000,
+      "allowedClients": ["react", "wpf"]
+    },
+    {
+      "id": "ollama",
+      "kind": "external",
+      "version": "external",
+      "licence": "MIT",
+      "root": "",
+      "cwd": "",
+      "installCommand": [],
+      "manualInstall": "Install Ollama yourself; this manifest only reports its status and models.",
+      "startCommands": [],
+      "healthUrls": ["http://127.0.0.1:11434/api/tags"],
+      "networkInstall": false,
+      "healthTimeoutMs": 5000,
+      "allowedClients": ["react", "wpf"]
+    }
+  ]
+}

@@ -16,6 +16,8 @@
     "maxResults": 20,
     "staleDays": 180
   },
+  "toolSetupManifestPath": "shared/config/tool-setup.json",
+  "allowedSetupToolIds": ["storage", "agentApi", "omniVoice", "arcanaTeX", "ollama"],
   "models": {
     "text": "llama3.1:latest",
     "vision": "qwen2.5vl:3b"
@@ -152,7 +154,7 @@
         }
       },
       "allowedSkillIds": ["general-assistant", "vision-analysis", "arcanatex-project-documents"],
-      "allowedToolIds": ["agent.get_status", "ollama.list_models", "arcanatex.compile_check", "memory.search", "memory.get", "memory.maintain", "memory.propose_write"]
+      "allowedToolIds": ["agent.get_status", "ollama.list_models", "arcanatex.compile_check", "memory.search", "memory.get", "memory.maintain", "memory.propose_write", "local.setup", "local.setup.control"]
     },
     "wpf": {
       "channels": ["chat", "vision", "ambient"],
@@ -179,7 +181,7 @@
         }
       },
       "allowedSkillIds": ["general-assistant", "vision-analysis", "arcanatex-project-documents"],
-      "allowedToolIds": ["agent.get_status", "ollama.list_models", "arcanatex.compile_check", "memory.search", "memory.get", "memory.maintain", "memory.propose_write"]
+      "allowedToolIds": ["agent.get_status", "ollama.list_models", "arcanatex.compile_check", "memory.search", "memory.get", "memory.maintain", "memory.propose_write", "local.setup", "local.setup.control"]
     },
     "discord": {
       "channels": ["chat", "voice"],
