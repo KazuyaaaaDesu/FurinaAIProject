@@ -1,8 +1,46 @@
-
+import os
 import sys
 import json
 import base64
 import traceback
+from pathlib import Path
+
+
+def _register_nvidia_dlls() -> None:
+    if os.name != "nt":
+        return
+
+    # Layout: <repo>/services/speech/whisper/whisper_worker.py -> <repo>/discord-bot/.venv/...
+    repo_root = Path(__file__).resolve().parents[3]
+    candidate_roots = [
+        repo_root / "discord-bot" / ".venv" / "Lib" / "site-packages" / "nvidia",
+        Path(os.environ.get("VIRTUAL_ENV", "")) / "Lib" / "site-packages" / "nvidia",
+    ]
+
+    seen: set[str] = set()
+    prepended_paths: list[str] = []
+
+    for root in candidate_roots:
+        if not root or not root.is_dir():
+            continue
+        for bin_dir in sorted(root.glob(r"*\bin")):
+            if not bin_dir.is_dir():
+                continue
+            resolved = str(bin_dir.resolve())
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            prepended_paths.append(resolved)
+            if hasattr(os, "add_dll_directory"):
+                os.add_dll_directory(resolved)
+
+    if prepended_paths:
+        os.environ["PATH"] = os.pathsep.join(
+            prepended_paths + [os.environ.get("PATH", "")]
+        )
+
+
+_register_nvidia_dlls()
 
 import av
 import numpy as np
