@@ -53,7 +53,10 @@ a host — so a stray config edit fails loudly instead of quietly redirecting tr
 ## Behaviour changes worth knowing
 
 - `PUT /api/memories` now **requires** `expectedRevision` and returns the new
-  revision. The web client was updated; anything else that writes memories must be.
+  revision. Both in-repo writers were updated — the web app and the WPF memory
+  manager (`apps/desktop-wpf/MemoryManagerWindow.xaml.cs`), which previously sent
+  the store with no revision and would fail every save with 400. Anything else
+  that writes memories must send it too.
 - Tool invoke can now answer **409** (duplicate id) and **429** (capacity).
 - A cancelled tool call answers **499**; the cancel endpoint still answers
   **200 `cancellation_requested`**.
@@ -93,5 +96,10 @@ updated `api`, `storage`, `agent-skills`, `conversation-state`.
   new dependencies).
 - Ollama and the storage service were exercised with stubs and a local test server,
   never the live services.
+- The WPF fix **now compiles**: `dotnet build apps/desktop-wpf/Fufuu.Wpf.csproj -c Debug`
+  succeeds with 0 errors on the .NET 10 SDK (10.0.405, installed user-locally at
+  `C:\Users\Miggy\.dotnet`). The two `CS0414` warnings are pre-existing and live in
+  `Pet/DesktopPetWindow.xaml.cs`, which this patch does not touch. Runtime behaviour
+  (a live save, a real 409) has still not been exercised.
 
 Full finding-by-finding record: `G:\agents\Documents\lumi-bugfix-verification-2026.md`.

@@ -67,5 +67,10 @@ export function validateAgentConfig(config) {
   validateUpstreamUrl("ollamaUrl", config.ollamaUrl, allowedHosts);
   validateUpstreamUrl("storageUrl", config.storageUrl, allowedHosts);
 
+  // Optional: only present when the local arcanaTeX tool is configured.
+  if (config.arcanatexUrl !== undefined) {
+    validateUpstreamUrl("arcanatexUrl", config.arcanatexUrl, allowedHosts);
+  }
+
   return config;
 }

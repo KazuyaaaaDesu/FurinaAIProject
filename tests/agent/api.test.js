@@ -83,8 +83,8 @@ test("health and capability endpoints report versioned API without changing lega
   assert.deepEqual(capabilities.clients.map((client) => client.id), ["react", "wpf", "discord"]);
   assert.equal(capabilities.features.emotion, true);
   for (const [clientId, expected] of [
-    ["react", ["general-assistant", "vision-analysis"]],
-    ["wpf", ["general-assistant", "vision-analysis"]],
+    ["react", ["arcanatex-project-documents", "general-assistant", "vision-analysis"]],
+    ["wpf", ["arcanatex-project-documents", "general-assistant", "vision-analysis"]],
     ["discord", ["general-assistant"]],
   ]) {
     const skills = await (await fetch(`${base}/api/v1/skills?clientId=${clientId}`)).json();

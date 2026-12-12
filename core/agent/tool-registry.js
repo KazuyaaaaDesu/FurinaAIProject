@@ -1,5 +1,20 @@
+import { realpath } from "node:fs/promises";
+import path from "node:path";
 import { AgentError, isRecord, rejectUnknownKeys } from "./policies.js";
 import { readJsonCapped } from "./upstream-body.js";
+
+const MAX_ARCANATEX_SOURCE_BYTES = 100_000;
+const MAX_ARCANATEX_DIAGNOSTICS = 50;
+const MAX_ARCANATEX_MESSAGE_CHARS = 500;
+// The read cap must sit above the tool's 8 KiB output cap, or a verbose compile
+// result would be refused instead of trimmed down to what the tool may return.
+const MAX_ARCANATEX_RESPONSE_BYTES = 64 * 1024;
+
+function isPathInside(child, parent) {
+  const base = path.resolve(parent);
+  const target = path.resolve(child);
+  return target === base || target.startsWith(base + path.sep);
+}
 
 const EMPTY_ARGUMENTS = Object.freeze({
   type: "object",
@@ -48,6 +63,135 @@ export function createToolRegistry(config, fetchImpl = fetch) {
         };
       },
     }],
+    ["arcanatex.compile_check", {
+      id: "arcanatex.compile_check",
+      description: "Run the local arcanaTeX compile check on Markdown/LaTeX source and return its diagnostics. Requires explicit user confirmation.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          source: { type: "string" },
+          title: { type: "string" },
+          projectPath: { type: "string" },
+        },
+        required: ["source"],
+        additionalProperties: false,
+      },
+      readOnly: true,
+      // Not Discord: its history is untrusted and process-local.
+      allowedClients: ["react", "wpf"],
+      timeoutMs: 120_000,
+      maxOutputBytes: 8192,
+      confirmationRequired: true,
+      handler: async ({ signal, arguments: args }) => {
+        const source = args.source;
+        if (typeof source !== "string" || source.trim().length === 0) {
+          throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", "source must be a non-empty string.");
+        }
+        if (Buffer.byteLength(source, "utf8") > MAX_ARCANATEX_SOURCE_BYTES) {
+          throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", "source exceeds 100000 bytes.");
+        }
+
+        let title;
+        if (args.title !== undefined) {
+          if (
+            typeof args.title !== "string" ||
+            args.title.length > 120 ||
+            /[\\/]/.test(args.title)
+          ) {
+            throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", "title must be at most 120 characters and contain no path separators.");
+          }
+          title = args.title;
+        }
+
+        // Only paths that really sit inside a configured root are forwarded, and
+        // the check runs on the resolved real path so a symlink cannot escape.
+        let projectPath;
+        if (args.projectPath !== undefined) {
+          if (typeof args.projectPath !== "string" || args.projectPath.trim().length === 0) {
+            throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", "projectPath must be a non-empty string.");
+          }
+          const roots = Array.isArray(config.arcanatexProjectRoots)
+            ? config.arcanatexProjectRoots
+            : [];
+          if (roots.length === 0) {
+            throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", "projectPath is disabled until arcanatexProjectRoots is configured.");
+          }
+          let resolved;
+          try {
+            resolved = await realpath(args.projectPath);
+          } catch {
+            throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", "projectPath does not exist.");
+          }
+          // Resolve the configured roots too: a symlinked or case-variant root
+          // would otherwise false-reject a legitimate path inside it. A root that
+          // cannot be resolved falls back to its normalised form and simply
+          // matches nothing it should not.
+          const resolvedRoots = await Promise.all(roots.map(async (root) => {
+            try {
+              return await realpath(root);
+            } catch {
+              return path.resolve(root);
+            }
+          }));
+          if (!resolvedRoots.some((root) => isPathInside(resolved, root))) {
+            throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", "projectPath is outside the configured arcanatexProjectRoots.");
+          }
+          projectPath = resolved;
+        }
+
+        const response = await fetchImpl(`${config.arcanatexUrl}/api/compile`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            source,
+            ...(title ? { title } : {}),
+            ...(projectPath ? { projectPath } : {}),
+          }),
+          signal,
+        });
+
+        if (!response.ok) {
+          throw new AgentError(502, "ARCANATEX_UPSTREAM_ERROR", "The local arcanaTeX service returned an error.");
+        }
+
+        // Same capped read as every other upstream: the compile result is bounded
+        // by the tool's own output limit, not by the service's goodwill.
+        const payload = await readJsonCapped(response, MAX_ARCANATEX_RESPONSE_BYTES);
+        if (!isRecord(payload) || typeof payload.status !== "string") {
+          throw new AgentError(502, "ARCANATEX_RESPONSE_INVALID", "The local arcanaTeX service returned an invalid compile result.");
+        }
+
+        const diagnostics = Array.isArray(payload.diagnostics) ? payload.diagnostics : [];
+
+        // Bounded by the whole serialised result, not just the entry count: 50
+        // messages of 500 characters would pass the count cap and still blow the
+        // tool's 8 KiB output limit.
+        const result = {
+          status: payload.status.slice(0, 40),
+          engine: typeof payload.engine === "string" ? payload.engine.slice(0, 40) : "tectonic",
+          diagnostics: [],
+        };
+
+        for (const entry of diagnostics) {
+          if (result.diagnostics.length >= MAX_ARCANATEX_DIAGNOSTICS) break;
+
+          const diagnostic = isRecord(entry) ? entry : {};
+          result.diagnostics.push({
+            severity: typeof diagnostic.severity === "string" ? diagnostic.severity.slice(0, 20) : "info",
+            message: typeof diagnostic.message === "string"
+              ? diagnostic.message.slice(0, MAX_ARCANATEX_MESSAGE_CHARS)
+              : "",
+          });
+
+          if (Buffer.byteLength(JSON.stringify(result), "utf8") > 8192 - 128) {
+            result.diagnostics.pop();
+            break;
+          }
+        }
+
+        return result;
+      },
+    }],
   ]);
 
   return {
@@ -85,7 +229,13 @@ export function createToolRegistry(config, fetchImpl = fetch) {
       }
 
       try {
-        const result = await tool.handler({ signal: controller.signal });
+        // Handlers that take no arguments ignore these; tool handlers that do
+        // (arcanatex.compile_check) need their validated arguments and the caller.
+        const result = await tool.handler({
+          signal: controller.signal,
+          arguments: args,
+          clientId,
+        });
         if (!isRecord(result)) {
           throw new AgentError(502, "TOOL_OUTPUT_INVALID", "Tool returned an invalid result.");
         }

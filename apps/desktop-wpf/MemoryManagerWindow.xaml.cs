@@ -3,6 +3,7 @@ using System;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -165,6 +166,14 @@ public partial class MemoryManagerWindow : Window
             await LoadMemoriesAsync();
             StatusText.Text = "Memory saved.";
         }
+        catch (MemoryConflictException ex)
+        {
+            // Another window saved first. Reload the list so it matches the store,
+            // but keep what the user typed so the edit can be repeated against the
+            // current revision instead of being retyped.
+            await LoadMemoriesAsync();
+            StatusText.Text = ex.Message;
+        }
         catch (Exception ex)
         {
             StatusText.Text = "Save failed: " + ex.Message;
@@ -218,6 +227,12 @@ public partial class MemoryManagerWindow : Window
             await LoadMemoriesAsync();
             StatusText.Text = "Memory deleted.";
         }
+        catch (MemoryConflictException ex)
+        {
+            ResetEditor();
+            await LoadMemoriesAsync();
+            StatusText.Text = ex.Message;
+        }
         catch (Exception ex)
         {
             StatusText.Text = "Delete failed: " + ex.Message;
@@ -226,16 +241,44 @@ public partial class MemoryManagerWindow : Window
 
     private async Task PutStoreAsync(JsonObject store)
     {
+        // The storage API is compare-and-swap: the write carries the revision the
+        // store was read at, so a save from another window is refused rather than
+        // silently overwritten. The revision comes from the same GET this store
+        // object was loaded with; 0 covers a store file that predates revisions.
+        var payload = new JsonObject
+        {
+            ["version"] = 1,
+            ["expectedRevision"] = store["revision"]?.GetValue<int>() ?? 0,
+            ["memories"] = store["memories"]!.DeepClone()
+        };
+
         using var request = new HttpRequestMessage(HttpMethod.Put, Endpoint)
         {
             Content = new StringContent(
-                store.ToJsonString(),
+                payload.ToJsonString(),
                 Encoding.UTF8,
                 "application/json")
         };
 
         using var response = await Http.SendAsync(request);
+
+        if (response.StatusCode == HttpStatusCode.Conflict)
+        {
+            throw new MemoryConflictException();
+        }
+
         response.EnsureSuccessStatusCode();
+    }
+
+    /// <summary>
+    /// The store moved on between this window's read and its write.
+    /// </summary>
+    private sealed class MemoryConflictException : Exception
+    {
+        public MemoryConflictException()
+            : base("Memories changed in another window. The list was refreshed; try again.")
+        {
+        }
     }
 
     private async void RefreshButton_Click(

@@ -8,6 +8,8 @@
   "maxConcurrentRequests": 16,
   "ollamaUrl": "http://127.0.0.1:11434",
   "storageUrl": "http://127.0.0.1:4317",
+  "arcanatexUrl": "http://127.0.0.1:3001",
+  "arcanatexProjectRoots": [],
   "models": {
     "text": "llama3.1:latest",
     "vision": "qwen2.5vl:3b"
@@ -128,8 +130,8 @@
           "memoryMode": "none"
         }
       },
-      "allowedSkillIds": ["general-assistant", "vision-analysis"],
-      "allowedToolIds": ["agent.get_status", "ollama.list_models"]
+      "allowedSkillIds": ["general-assistant", "vision-analysis", "arcanatex-project-documents"],
+      "allowedToolIds": ["agent.get_status", "ollama.list_models", "arcanatex.compile_check"]
     },
     "wpf": {
       "channels": ["chat", "vision", "ambient"],
@@ -150,11 +152,12 @@
       "channelPromptOrder": ["memory", "channel"],
       "channelOverrides": {
         "ambient": {
-          "historyLimit": 0
+          "historyLimit": 0,
+          "memoryMode": "none"
         }
       },
-      "allowedSkillIds": ["general-assistant", "vision-analysis"],
-      "allowedToolIds": ["agent.get_status", "ollama.list_models"]
+      "allowedSkillIds": ["general-assistant", "vision-analysis", "arcanatex-project-documents"],
+      "allowedToolIds": ["agent.get_status", "ollama.list_models", "arcanatex.compile_check"]
     },
     "discord": {
       "channels": ["chat", "voice"],
