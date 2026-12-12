@@ -91,3 +91,6 @@ omnivoice/tmp/
 data/conversations.json
 
 data/memory.pre-vault-*.json
+voicelines/omnivoice_test.py
+voicelines/out.wav
+voicelines/test.wav
