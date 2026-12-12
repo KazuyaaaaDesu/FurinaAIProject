@@ -14,14 +14,18 @@ import {
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const config = JSON.parse(await readFile(path.join(ROOT, "shared/config/agent.json"), "utf8"));
 
-test("per-client prior-message limits preserve each application's total context cap", () => {
+test("every client keeps the same prior-message limit", () => {
   const history = Array.from({ length: 40 }, (_, index) => ({
     role: index % 2 ? "assistant" : "user",
     content: `message ${index}`,
   }));
-  assert.equal(selectHistory(history, config.clientPolicies.react.historyLimit).length, 7);
-  assert.equal(selectHistory(history, config.clientPolicies.wpf.historyLimit).length, 29);
-  assert.equal(selectHistory(history, config.clientPolicies.discord.historyLimit).length, 20);
+  for (const clientId of ["react", "wpf", "discord"]) {
+    assert.equal(
+      selectHistory(history, config.clientPolicies[clientId].historyLimit).length,
+      7,
+      clientId,
+    );
+  }
 });
 
 test("React memory retrieval ranks relevant notes and falls back to five", () => {

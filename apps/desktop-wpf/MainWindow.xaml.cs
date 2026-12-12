@@ -100,6 +100,9 @@ public partial class MainWindow : Window
     private string? _lastVisionRemark;
     private DateTime _lastVisionRemarkUtc = DateTime.MinValue;
 
+    private readonly List<AgentSkillInfo> _availableSkills = new();
+    private bool _skillSelectionLoading;
+
     public MainWindow()
     {
         InitializeComponent();
@@ -110,6 +113,7 @@ public partial class MainWindow : Window
 
             await LoadConversationAsync();
             await CheckAgentApiAsync();
+            await LoadSkillsAsync();
 
             UpdateVisionButton();
         };
@@ -554,7 +558,8 @@ public partial class MainWindow : Window
             CreatedAt = ReadOptionalString(value, "createdAt") ?? "",
             UpdatedAt = ReadOptionalString(value, "updatedAt") ?? "",
             Summary = ReadOptionalString(value, "summary"),
-            Instructions = ReadOptionalString(value, "instructions")
+            Instructions = ReadOptionalString(value, "instructions"),
+            ManualSkillId = ReadOptionalString(value, "manualSkillId")
         };
     }
 
@@ -628,6 +633,7 @@ public partial class MainWindow : Window
         GetOrCreateAgentSessionId(conversation.Id);
         _historyLoaded = true;
         _historyLoadFailed = false;
+        SelectCurrentSkill();
         MessageInput.Focus();
     }
 
@@ -774,6 +780,163 @@ public partial class MainWindow : Window
             _activeConversation?.Title ?? "No conversation selected";
         ActiveMoodText.Text = $"Mood · {_activeMood}";
         RefreshConversationList();
+    }
+
+    // ------------------------------------------------------------
+    // Skills (manual selection mirrors the shared conversation record)
+    // ------------------------------------------------------------
+
+    private async Task LoadSkillsAsync()
+    {
+        try
+        {
+            var skills = await _agentApi.GetSkillsAsync("wpf");
+
+            _availableSkills.Clear();
+            _availableSkills.AddRange(skills);
+
+            _skillSelectionLoading = true;
+            try
+            {
+                SkillSelector.Items.Clear();
+                SkillSelector.Items.Add(new SkillChoice(null, "Automatic"));
+                foreach (var skill in _availableSkills)
+                    SkillSelector.Items.Add(new SkillChoice(skill.Id, skill.Name));
+            }
+            finally
+            {
+                _skillSelectionLoading = false;
+            }
+
+            SelectCurrentSkill();
+        }
+        catch (Exception ex)
+        {
+            _skillSelectionLoading = false;
+            ActiveSkillStatus.Text = "Skills unavailable";
+            System.Diagnostics.Debug.WriteLine($"Lumi skill list failed: {ex}");
+        }
+    }
+
+    // Shows the stored choice. A stored id the server no longer offers stays
+    // visible as unavailable rather than silently reverting to Automatic.
+    private void SelectCurrentSkill()
+    {
+        if (SkillSelector.Items.Count == 0)
+            return;
+
+        var desired = _activeConversation?.ManualSkillId;
+        _skillSelectionLoading = true;
+        try
+        {
+            var match = SkillSelector.Items
+                .OfType<SkillChoice>()
+                .FirstOrDefault(choice =>
+                    string.Equals(choice.Id, desired, StringComparison.Ordinal));
+
+            if (desired is not null && match is null)
+            {
+                var unavailable = new SkillChoice(desired, desired + " (unavailable)");
+                SkillSelector.Items.Add(unavailable);
+                SkillSelector.SelectedItem = unavailable;
+                ActiveSkillStatus.Text = "Active: " + unavailable.Name;
+                return;
+            }
+
+            SkillSelector.SelectedItem = match ??
+                SkillSelector.Items.OfType<SkillChoice>().FirstOrDefault();
+            ActiveSkillStatus.Text = desired is null
+                ? "Active: Automatic"
+                : "Active: " + (match?.Name ?? desired);
+        }
+        finally
+        {
+            _skillSelectionLoading = false;
+        }
+    }
+
+    private async void SkillSelector_SelectionChanged(
+        object sender,
+        SelectionChangedEventArgs e)
+    {
+        if (_skillSelectionLoading || _activeConversation is null)
+            return;
+        if (SkillSelector.SelectedItem is not SkillChoice choice)
+            return;
+
+        var conversation = _activeConversation;
+        if (string.Equals(
+                conversation.ManualSkillId,
+                choice.Id,
+                StringComparison.Ordinal))
+            return;
+
+        try
+        {
+            var endpoint = $"{StorageEndpoint}/{Uri.EscapeDataString(conversation.Id)}";
+            var body = new JsonObject
+            {
+                ["expectedRevision"] = conversation.Revision,
+                // Explicit null clears manual selection back to Automatic.
+                ["manualSkillId"] = choice.Id
+            };
+            // PUT is the targeted conversation update (it applies only the fields
+            // present). PATCH on this route is rename-only and rejects this key.
+            using var request = new HttpRequestMessage(HttpMethod.Put, endpoint)
+            {
+                Content = new StringContent(
+                    body.ToJsonString(),
+                    Encoding.UTF8,
+                    "application/json")
+            };
+            using var response = await Http.SendAsync(request);
+
+            if (response.StatusCode == System.Net.HttpStatusCode.Conflict)
+            {
+                await ReloadConversationAfterSkillConflictAsync(conversation.Id);
+                return;
+            }
+
+            await EnsureStorageSuccessAsync(response);
+            var saved = ParseConversationResponse(
+                await response.Content.ReadAsStringAsync());
+            AddOrUpdateConversation(saved);
+            if (_activeConversationId == saved.Id)
+                _activeConversation = saved;
+            SelectCurrentSkill();
+            SetFooterStatus(choice.Id is null
+                ? "Skill set to Automatic."
+                : $"Skill set to \"{choice.Name}\".");
+        }
+        catch (Exception ex)
+        {
+            FooterStatus.Text = "Couldn't change the skill: " + ex.Message;
+            SelectCurrentSkill();
+        }
+    }
+
+    private async Task ReloadConversationAfterSkillConflictAsync(string id)
+    {
+        try
+        {
+            var latest = await GetConversationAsync(id);
+            AddOrUpdateConversation(latest);
+            if (_activeConversationId == id)
+                _activeConversation = latest;
+            SelectCurrentSkill();
+            FooterStatus.Text =
+                "This chat changed in another window - the skill was reloaded.";
+        }
+        catch (Exception ex)
+        {
+            FooterStatus.Text = "Couldn't reload this chat: " + ex.Message;
+            SelectCurrentSkill();
+        }
+    }
+
+    private sealed record SkillChoice(string? Id, string Name)
+    {
+        public override string ToString() => Name;
     }
 
     private void SetFooterStatus(string message)
@@ -1668,7 +1831,8 @@ public partial class MainWindow : Window
                 new AgentConversationContext(
                     requestMood,
                     requestConversation.Summary,
-                    requestConversation.Instructions));
+                    requestConversation.Instructions),
+                requestConversation.ManualSkillId);
 
             if (!IsCurrentConversation(requestConversationId, requestGeneration))
                 return;
@@ -1995,6 +2159,7 @@ public partial class MainWindow : Window
         public required string UpdatedAt { get; set; }
         public string? Summary { get; set; }
         public string? Instructions { get; set; }
+        public string? ManualSkillId { get; set; }
     }
 
     private sealed record ChatMessage(
