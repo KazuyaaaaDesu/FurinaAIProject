@@ -21,6 +21,8 @@ import {
   type ConversationMood,
 } from "./conversation-api";
 import {
+  buildMemorySaveRequest,
+  classifyMemorySaveResponse,
   createConversationRecord,
   findSkillByName,
   getOrCreateAgentSessionId,
@@ -92,6 +94,7 @@ type StoredMemory = {
 
 type MemoryStore = {
   version: 1;
+  revision?: number;
   memories: StoredMemory[];
 };
 
@@ -250,6 +253,9 @@ function ChatApp() {
   const [screenPreview, setScreenPreview] = useState<string | null>(null);
 
   const [memories, setMemories] = useState<StoredMemory[]>([]);
+  // Revision of the store this window last read. Every save sends it back so a
+  // second window cannot silently overwrite memories it never saw.
+  const [memoryRevision, setMemoryRevision] = useState(0);
   const [memoryDraft, setMemoryDraft] = useState("");
   const [memoryPanelOpen, setMemoryPanelOpen] = useState(false);
   const [memoryLoading, setMemoryLoading] = useState(false);
@@ -634,48 +640,55 @@ function ChatApp() {
     };
   }, []);
 
-  // Load long-term memories separately from conversation history.
+  // Fetching and applying are separate: the effect calls the pure fetch and
+  // applies the result in a callback (the pattern React expects), while the 409
+  // conflict path can reuse both without touching the effect.
+  async function fetchMemoryStore(): Promise<MemoryStore> {
+    const response = await fetch(MEMORY_URL);
+
+    if (!response.ok) {
+      throw new Error(`Memory server returned HTTP ${response.status}`);
+    }
+
+    const store = (await response.json()) as MemoryStore;
+
+    if (
+      store.version !== 1 ||
+      !Array.isArray(store.memories) ||
+      !store.memories.every(
+        (memory) =>
+          memory &&
+          typeof memory.id === "string" &&
+          typeof memory.content === "string" &&
+          typeof memory.createdAt === "string",
+      )
+    ) {
+      throw new Error("The memory storage format is invalid.");
+    }
+
+    return store;
+  }
+
+  function applyMemoryStore(store: MemoryStore) {
+    setMemories(store.memories);
+    setMemoryRevision(typeof store.revision === "number" ? store.revision : 0);
+  }
+
   useEffect(() => {
     let cancelled = false;
 
-    async function loadMemories() {
-      try {
-        const response = await fetch(MEMORY_URL);
+    void fetchMemoryStore()
+      .then((store) => {
+        if (!cancelled) applyMemoryStore(store);
+      })
+      .catch((loadError: unknown) => {
+        if (cancelled) return;
 
-        if (!response.ok) {
-          throw new Error(`Memory server returned HTTP ${response.status}`);
-        }
-
-        const store = (await response.json()) as MemoryStore;
-
-        if (
-          store.version !== 1 ||
-          !Array.isArray(store.memories) ||
-          !store.memories.every(
-            (memory) =>
-              memory &&
-              typeof memory.id === "string" &&
-              typeof memory.content === "string" &&
-              typeof memory.createdAt === "string",
-          )
-        ) {
-          throw new Error("The memory storage format is invalid.");
-        }
-
-        if (!cancelled) {
-          setMemories(store.memories);
-        }
-      } catch (loadError) {
-        if (!cancelled) {
-          console.error("[Lumi] Could not load memories:", loadError);
-          setError(
-            `Memory loading failed: ${getErrorMessage(loadError)}. Chat history can still work independently.`,
-          );
-        }
-      }
-    }
-
-    void loadMemories();
+        console.error("[Lumi] Could not load memories:", loadError);
+        setError(
+          `Memory loading failed: ${getErrorMessage(loadError)}. Chat history can still work independently.`,
+        );
+      });
 
     return () => {
       cancelled = true;
@@ -694,17 +707,39 @@ function ChatApp() {
     const response = await fetch(MEMORY_URL, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        version: 1,
-        memories: nextMemories,
-      } satisfies MemoryStore),
+      body: JSON.stringify(buildMemorySaveRequest(memoryRevision, nextMemories)),
     });
 
-    if (!response.ok) {
-      const details = await response.text();
+    // One read, then classify: the body may be JSON on success and text on error.
+    const raw = await response.text().catch(() => "");
+    let payload: { revision?: number } | null;
+    try {
+      payload = raw ? JSON.parse(raw) : null;
+    } catch {
+      payload = null;
+    }
+
+    const outcome = classifyMemorySaveResponse(response.status, payload);
+
+    if (outcome.kind === "conflict") {
+      // Another window saved while this one was open. Reload so the list on
+      // screen matches the file, and let the caller report the conflict.
+      void fetchMemoryStore()
+        .then(applyMemoryStore)
+        .catch(() => {});
       throw new Error(
-        `Memory save failed (HTTP ${response.status}): ${details}`,
+        "Memories changed in another window. The list was reloaded; try again.",
       );
+    }
+
+    if (outcome.kind === "error") {
+      throw new Error(
+        `Memory save failed (HTTP ${outcome.status}): ${raw || "no details"}`,
+      );
+    }
+
+    if (outcome.revision !== null) {
+      setMemoryRevision(outcome.revision);
     }
   }
 

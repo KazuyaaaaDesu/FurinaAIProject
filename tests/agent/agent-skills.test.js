@@ -334,7 +334,7 @@ test("parallel conversations receive independent automatically selected skills",
   assert.doesNotMatch(tablePrompt, /Use visible evidence/);
 });
 
-test("manual skill activation merges automatic resource selection without changing session state", async (t) => {
+test("session activation merges automatic resource selection and is reported as automatic", async (t) => {
   const finalPrompts = [];
   const { config, agent } = await setupAgent(t, selectorFetchFactory(finalPrompts));
   agent.skills.activate(
@@ -350,7 +350,7 @@ test("manual skill activation merges automatic resource selection without changi
   assert.deepEqual(result.skillTrace.selected.map(({ id, automatic }) => ({
     id,
     automatic,
-  })), [{ id: "image-review", automatic: false }]);
+  })), [{ id: "image-review", automatic: true }]);
   assert.deepEqual(result.skillTrace.loadedResources, [{
     skillId: "image-review",
     path: "references/visual-guide.md",
@@ -495,6 +495,12 @@ test("React, WPF, and Discord use the same automatic skill-selection core", asyn
   const { config, agent } = await setupAgent(t, async (url, options) => {
     if (url === `${baseConfig.storageUrl}/api/memories`) {
       return new Response(JSON.stringify({ version: 1, memories: [] }), { status: 200 });
+    }
+    if (url === `${baseConfig.storageUrl}/api/memory/notes`) {
+      return new Response(JSON.stringify({ version: 1, revision: 0, notes: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
     }
     return selectorFetchFactory(finalPrompts)(url, options);
   });

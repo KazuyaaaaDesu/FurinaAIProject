@@ -9,6 +9,21 @@ import {
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
+import {
+  MAX_NOTES,
+  buildIndexText,
+  createNote,
+  isNoteId,
+  maintenanceReport,
+  normalizeStore,
+  projectMemories,
+  reconcileCompat,
+  searchNotes,
+  serializeStore,
+  slugify,
+  updateNote,
+  validateNotePayload,
+} from "./memory-vault.js";
 
 const ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -19,6 +34,10 @@ const DATA_DIR = process.env.LUMI_STORAGE_DATA_DIR
   : path.join(ROOT, "data");
 const CONVERSATIONS_FILE = path.join(DATA_DIR, "conversations.json");
 const MEMORY_FILE = path.join(DATA_DIR, "memory.json");
+// Derived artifacts live beside the store, never as a second source of truth.
+const MEMORY_DIR = path.join(DATA_DIR, "memory");
+const MEMORY_INDEX_FILE = path.join(MEMORY_DIR, "INDEX.md");
+const MAX_SEARCH_RESULTS = 50;
 
 const HOST = process.env.LUMI_STORAGE_HOST ?? "127.0.0.1";
 const PORT = Number(process.env.LUMI_STORAGE_PORT ?? 4317);
@@ -54,10 +73,11 @@ let memorySaveQueue = Promise.resolve();
 
 async function ensureFiles() {
   await mkdir(DATA_DIR, { recursive: true });
+  await mkdir(MEMORY_DIR, { recursive: true });
 
   for (const [file, initial] of [
     [CONVERSATIONS_FILE, { version: 1, conversations: [] }],
-    [MEMORY_FILE, { version: 1, memories: [] }],
+    [MEMORY_FILE, { version: 1, revision: 0, memories: [] }],
   ]) {
     try {
       await readFile(file, "utf8");
@@ -109,6 +129,37 @@ async function readBody(req) {
   }
 }
 
+// A record accepted by the whole-store PUT must be a usable conversation, not
+// just an object. Legacy records may omit mood/timestamps (the read path
+// normalises those), but id, title and messages are required.
+function validateConversationRecord(conversation) {
+  if (
+    !conversation ||
+    typeof conversation !== "object" ||
+    Array.isArray(conversation) ||
+    !validateConversationId(conversation.id) ||
+    typeof conversation.title !== "string" ||
+    conversation.title.trim().length === 0 ||
+    conversation.title.length > 120 ||
+    !validateConversationMessages(conversation.messages) ||
+    (conversation.mood !== undefined && !CONVERSATION_MOODS.has(conversation.mood))
+  ) {
+    return false;
+  }
+
+  for (const field of ["createdAt", "updatedAt"]) {
+    if (
+      conversation[field] !== undefined &&
+      (typeof conversation[field] !== "string" ||
+        Number.isNaN(Date.parse(conversation[field])))
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 function validateConversationStore(body) {
   return (
     body &&
@@ -116,12 +167,7 @@ function validateConversationStore(body) {
     !Array.isArray(body) &&
     body.version === 1 &&
     Array.isArray(body.conversations) &&
-    body.conversations.every(
-      (conversation) =>
-        conversation &&
-        typeof conversation === "object" &&
-        !Array.isArray(conversation),
-    )
+    body.conversations.every(validateConversationRecord)
   );
 }
 
@@ -339,6 +385,58 @@ async function atomicSave(file, data, prefix) {
 async function readStore(file) {
   const contents = await readFile(file, "utf8");
   return JSON.parse(contents.replace(/^\uFEFF/, ""));
+}
+
+async function atomicWriteText(file, text, prefix) {
+  const tempFile = path.join(DATA_DIR, `${prefix}-${randomUUID()}.tmp`);
+
+  try {
+    await writeFile(tempFile, text, { encoding: "utf8", flag: "wx" });
+    await rename(tempFile, file);
+  } catch (error) {
+    await unlink(tempFile).catch(() => {});
+    throw error;
+  }
+}
+
+async function readMemoryStore() {
+  return normalizeStore(await readStore(MEMORY_FILE));
+}
+
+// The index is derived: a failure to write it must never fail the write that
+// made it stale, because the next successful write regenerates it.
+async function rebuildIndex(notes) {
+  try {
+    await atomicWriteText(MEMORY_INDEX_FILE, buildIndexText(notes), "index");
+  } catch (error) {
+    console.error(JSON.stringify({
+      event: "memory-index-error",
+      code: error.code ?? null,
+    }));
+  }
+}
+
+async function saveMemoryStore(store) {
+  await atomicSave(MEMORY_FILE, serializeStore(store), "memory");
+  await rebuildIndex(store.notes);
+}
+
+// One queue for every memory mutation, so a note write and a compatibility
+// write can never interleave their read-modify-write cycles.
+async function mutateMemoryStore(operation) {
+  const run = memorySaveQueue.then(async () => {
+    const store = await readMemoryStore();
+    const { next, value } = await operation(store);
+    await saveMemoryStore(next);
+    return value;
+  });
+
+  memorySaveQueue = run.catch(() => {});
+  return run;
+}
+
+function storageError(status, code, message) {
+  return Object.assign(new Error(message), { status, code });
 }
 
 const server = http.createServer(async (req, res) => {
@@ -592,7 +690,11 @@ const server = http.createServer(async (req, res) => {
         return send(
           res,
           400,
-          { error: "Expected { version: 1, conversations: [...] }." },
+          {
+            error:
+              "Expected { version: 1, conversations: [...] } where every record has an id, " +
+              "a non-empty title and a valid messages array (mood and timestamps are optional for legacy records).",
+          },
           origin,
         );
       }
@@ -619,9 +721,20 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { status: "saved" }, origin);
     }
 
-    // New persistent-memory endpoints
+    // ---- Memory vault: notes are canonical, /api/memories is the legacy view.
     if (req.method === "GET" && url.pathname === "/api/memories") {
-      return send(res, 200, await readStore(MEMORY_FILE), origin);
+      const store = await readMemoryStore();
+
+      return send(
+        res,
+        200,
+        {
+          version: 1,
+          revision: store.revision,
+          memories: projectMemories(store.notes),
+        },
+        origin,
+      );
     }
 
     if (req.method === "PUT" && url.pathname === "/api/memories") {
@@ -633,32 +746,341 @@ const server = http.createServer(async (req, res) => {
           400,
           {
             error:
-              "Expected { version: 1, memories: [{ id, content, createdAt }] }. " +
+              "Expected { version: 1, expectedRevision, memories: [{ id, content, createdAt }] }. " +
               `Maximum ${MAX_MEMORIES} memories; each content must be 1–${MAX_MEMORY_LENGTH} characters.`,
           },
           origin,
         );
       }
 
-      const operation = memorySaveQueue.then(() =>
-        atomicSave(MEMORY_FILE, body, "memory"),
-      );
+      // Compare-and-swap: the client sends the revision it read, and a write that
+      // does not match is refused instead of silently replacing newer memories
+      // saved by another window.
+      if (
+        !Number.isSafeInteger(body.expectedRevision) ||
+        body.expectedRevision < 0
+      ) {
+        return send(
+          res,
+          400,
+          {
+            error: "expectedRevision must be a non-negative integer.",
+            code: "MEMORY_REVISION_REQUIRED",
+          },
+          origin,
+        );
+      }
 
-      memorySaveQueue = operation.catch(() => {});
-      await operation;
+      const unsafe = body.memories.find((memory) => !isNoteId(memory.id));
+      if (unsafe) {
+        return send(
+          res,
+          400,
+          {
+            error: `Memory id "${unsafe.id}" is not a valid note id.`,
+            code: "NOTE_ID_INVALID",
+          },
+          origin,
+        );
+      }
 
-      return send(res, 200, { status: "saved" }, origin);
+      const revision = await mutateMemoryStore(async (store) => {
+        if (store.revision !== body.expectedRevision) {
+          throw storageError(409, "MEMORY_REVISION_CONFLICT", "Memory store changed since it was read.");
+        }
+        if (body.memories.length > MAX_NOTES) {
+          throw storageError(400, "NOTE_LIMIT_REACHED", `The vault holds at most ${MAX_NOTES} notes.`);
+        }
+
+        return {
+          next: {
+            version: 1,
+            revision: store.revision + 1,
+            notes: reconcileCompat(store.notes, body.memories),
+          },
+          value: store.revision + 1,
+        };
+      });
+
+      return send(res, 200, { status: "saved", revision }, origin);
     }
+
+    if (req.method === "GET" && url.pathname === "/api/memory/notes") {
+      const store = await readMemoryStore();
+
+      return send(
+        res,
+        200,
+        { version: 1, revision: store.revision, notes: store.notes },
+        origin,
+      );
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/memory/notes") {
+      const body = await readBody(req);
+
+      if (!Number.isSafeInteger(body?.expectedRevision) || body.expectedRevision < 0) {
+        return send(
+          res,
+          400,
+          {
+            error: "expectedRevision must be a non-negative integer.",
+            code: "MEMORY_REVISION_REQUIRED",
+          },
+          origin,
+        );
+      }
+      const expectedRevision = body.expectedRevision;
+
+      const result = await mutateMemoryStore(async (store) => {
+        if (store.revision !== expectedRevision) {
+          throw storageError(409, "MEMORY_REVISION_CONFLICT", "Memory store changed since it was read.");
+        }
+        if (store.notes.length >= MAX_NOTES) {
+          throw storageError(400, "NOTE_LIMIT_REACHED", `The vault holds at most ${MAX_NOTES} notes.`);
+        }
+
+        const payload = { ...(body.note ?? {}) };
+        if (payload.id === undefined) {
+          const base = slugify(payload.content);
+          const taken = new Set(store.notes.map((note) => note.id));
+          let candidate = base;
+          let suffix = 2;
+          while (taken.has(candidate)) {
+            candidate = `${base}-${suffix}`;
+            suffix += 1;
+          }
+          payload.id = candidate;
+        }
+
+        const validated = validateNotePayload(payload, {
+          notes: store.notes,
+          creating: true,
+        });
+        if (!validated.ok) {
+          throw storageError(400, validated.code, validated.error);
+        }
+
+        const note = createNote(validated.value);
+
+        return {
+          next: {
+            version: 1,
+            revision: store.revision + 1,
+            notes: [...store.notes, note],
+          },
+          value: { note, revision: store.revision + 1 },
+        };
+      });
+
+      return send(res, 201, { status: "created", ...result }, origin);
+    }
+
+    if (url.pathname.startsWith("/api/memory/notes/")) {
+      const rawId = url.pathname.slice("/api/memory/notes/".length);
+
+      if (rawId.length === 0 || rawId.includes("/")) {
+        return send(res, 404, { error: "Not found." }, origin);
+      }
+
+      let id;
+      try {
+        id = decodeURIComponent(rawId);
+      } catch {
+        return send(res, 400, { error: "Note id is not valid URL encoding." }, origin);
+      }
+      if (!isNoteId(id)) {
+        return send(
+          res,
+          400,
+          { error: "Note id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$.", code: "NOTE_ID_INVALID" },
+          origin,
+        );
+      }
+
+      if (req.method === "GET") {
+        const store = await readMemoryStore();
+        const note = store.notes.find((entry) => entry.id === id);
+
+        if (!note) {
+          return send(res, 404, { error: "Note not found.", code: "NOTE_NOT_FOUND" }, origin);
+        }
+
+        return send(res, 200, { revision: store.revision, note }, origin);
+      }
+
+      if (req.method === "PUT") {
+        const body = await readBody(req);
+
+        if (!Number.isSafeInteger(body?.expectedRevision) || body.expectedRevision < 0) {
+          return send(
+            res,
+            400,
+            {
+              error: "expectedRevision must be a non-negative integer.",
+              code: "MEMORY_REVISION_REQUIRED",
+            },
+            origin,
+          );
+        }
+        const expectedRevision = body.expectedRevision;
+
+        const result = await mutateMemoryStore(async (store) => {
+          const index = store.notes.findIndex((entry) => entry.id === id);
+          if (index === -1) {
+            throw storageError(404, "NOTE_NOT_FOUND", "Note not found.");
+          }
+
+          const current = store.notes[index];
+          if (current.revision !== expectedRevision) {
+            throw storageError(409, "NOTE_REVISION_CONFLICT", "The note changed since it was read.");
+          }
+
+          const validated = validateNotePayload(
+            { ...(body.note ?? {}), id },
+            { notes: store.notes, creating: false },
+          );
+          if (!validated.ok) {
+            throw storageError(400, validated.code, validated.error);
+          }
+
+          const updated = updateNote(current, validated.value);
+          const notes = [...store.notes];
+          notes[index] = updated;
+
+          return {
+            next: { version: 1, revision: store.revision + 1, notes },
+            value: { note: updated, revision: store.revision + 1 },
+          };
+        });
+
+        return send(res, 200, { status: "saved", ...result }, origin);
+      }
+
+      if (req.method === "DELETE") {
+        // DELETE carries no body by convention; the note revision comes from the
+        // query string so a caller cannot accidentally delete a newer version.
+        const rawRevision = url.searchParams.get("expectedRevision");
+        const expectedRevision = rawRevision === null ? NaN : Number(rawRevision);
+
+        if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+          return send(
+            res,
+            400,
+            {
+              error: "expectedRevision must be a non-negative integer query parameter.",
+              code: "MEMORY_REVISION_REQUIRED",
+            },
+            origin,
+          );
+        }
+
+        const result = await mutateMemoryStore(async (store) => {
+          const index = store.notes.findIndex((entry) => entry.id === id);
+          if (index === -1) {
+            throw storageError(404, "NOTE_NOT_FOUND", "Note not found.");
+          }
+
+          const current = store.notes[index];
+          if (current.revision !== expectedRevision) {
+            throw storageError(409, "NOTE_REVISION_CONFLICT", "The note changed since it was read.");
+          }
+
+          const notes = store.notes.filter((entry) => entry.id !== id);
+          // Deleting a linked note leaves dangling links on its neighbours. That
+          // is reported, never repaired silently, because rewriting other notes
+          // is a content change the user did not ask for.
+          const danglingLinks = notes
+            .filter((entry) => entry.links.includes(id))
+            .map((entry) => entry.id);
+
+          return {
+            next: { version: 1, revision: store.revision + 1, notes },
+            value: { revision: store.revision + 1, danglingLinks },
+          };
+        });
+
+        return send(res, 200, { status: "deleted", ...result }, origin);
+      }
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/memory/index") {
+      const store = await readMemoryStore();
+
+      return send(
+        res,
+        200,
+        { revision: store.revision, index: buildIndexText(store.notes) },
+        origin,
+      );
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/memory/search") {
+      const query = (url.searchParams.get("q") ?? "").trim();
+      if (query.length === 0 || query.length > 200) {
+        return send(
+          res,
+          400,
+          { error: "q must be 1-200 characters.", code: "SEARCH_QUERY_INVALID" },
+          origin,
+        );
+      }
+
+      const rawLimit = url.searchParams.get("limit");
+      const limit = rawLimit === null ? 10 : Number(rawLimit);
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_SEARCH_RESULTS) {
+        return send(
+          res,
+          400,
+          { error: `limit must be 1-${MAX_SEARCH_RESULTS}.`, code: "SEARCH_LIMIT_INVALID" },
+          origin,
+        );
+      }
+
+      const store = await readMemoryStore();
+
+      return send(
+        res,
+        200,
+        { revision: store.revision, results: searchNotes(store.notes, query, limit) },
+        origin,
+      );
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/memory/maintenance") {
+      const store = await readMemoryStore();
+
+      return send(
+        res,
+        200,
+        { revision: store.revision, report: maintenanceReport(store.notes) },
+        origin,
+      );
+    }
+
 
     return send(res, 404, { error: "Not found." }, origin);
   } catch (error) {
-    console.error("Storage server error:", error);
+    const status = error.status ?? 500;
+
+    // Log the shape, not the payload. A raw error object carries absolute paths,
+    // environment details and stack frames from this machine into the service log.
+    console.error(JSON.stringify({
+      event: "storage-error",
+      status,
+      code: error.code ?? null,
+    }));
 
     return send(
       res,
-      error.status ?? 500,
+      status,
       {
-        error: error.status ? error.message : "Storage operation failed.",
+        // Internal failures get a fixed message; only deliberate client errors
+        // (4xx) may echo their own text back.
+        error:
+          status < 500 && typeof error.message === "string"
+            ? error.message
+            : "Storage operation failed.",
         ...(error.code ? { code: error.code } : {}),
       },
       origin,

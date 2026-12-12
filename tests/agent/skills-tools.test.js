@@ -21,7 +21,11 @@ test("registered skills are declarative and parse their metadata", async () => {
     registeredToolIds: toolRegistry.registeredIds(),
   });
   const discovered = skills.listFor("react", config.clientPolicies.react.allowedSkillIds);
-  assert.deepEqual(discovered.map((skill) => skill.id), ["general-assistant", "vision-analysis"]);
+  assert.deepEqual(discovered.map((skill) => skill.id), [
+    "arcanatex-project-documents",
+    "general-assistant",
+    "vision-analysis",
+  ]);
   const parsed = parseSkillDocument([
     "---",
     "id: local-example",
@@ -156,8 +160,20 @@ test("read-only tools require confirmation and strict arguments", async () => {
 test("tool discovery exposes only explicitly registered read-only handlers", () => {
   const tools = createToolRegistry(config, fetch);
   const discovered = tools.discover("react", config.clientPolicies.react.allowedToolIds);
-  assert.deepEqual(discovered.map((tool) => tool.id), ["agent.get_status", "ollama.list_models"]);
-  assert.ok(discovered.every((tool) => tool.readOnly === true));
+  assert.deepEqual(discovered.map((tool) => tool.id), [
+    "agent.get_status",
+    "ollama.list_models",
+    "arcanatex.compile_check",
+    "memory.search",
+    "memory.get",
+    "memory.maintain",
+    "memory.propose_write",
+  ]);
+  // Discovery may expose a write tool only when it demands confirmation; every
+  // other tool must be read-only.
+  assert.ok(discovered.every(
+    (tool) => tool.readOnly === true || tool.confirmationRequired === true,
+  ));
   assert.ok(discovered.every((tool) => !("handler" in tool)));
   assert.ok(!discovered.some((tool) => /shell|terminal|filesystem|command/i.test(tool.id)));
 });

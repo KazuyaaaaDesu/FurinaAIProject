@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -58,7 +58,7 @@ async function startStorage(t) {
     await rm(dataDirectory, { recursive: true, force: true });
   });
 
-  return { baseUrl, dataDirectory };
+  return { baseUrl, dataDirectory, getErrorOutput: () => errorOutput };
 }
 
 test("migrated storage API persists only inside its isolated configured directory", async (t) => {
@@ -84,21 +84,27 @@ test("migrated storage API persists only inside its isolated configured director
   assert.equal(saved.status, 200);
   assert.deepEqual(await (await fetch(`${baseUrl}/api/conversations`)).json(), store);
 
-  const memoryStore = {
-    version: 1,
-    memories: [{
-      id: "isolated-memory",
-      content: "temporary integration test",
-      createdAt: new Date().toISOString(),
-    }],
-  };
+  const memories = [{
+    id: "isolated-memory",
+    content: "temporary integration test",
+    createdAt: new Date().toISOString(),
+  }];
   const memorySave = await fetch(`${baseUrl}/api/memories`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(memoryStore),
+    body: JSON.stringify({
+      version: 1,
+      expectedRevision: 0,
+      memories,
+    }),
   });
   assert.equal(memorySave.status, 200);
-  assert.deepEqual(await (await fetch(`${baseUrl}/api/memories`)).json(), memoryStore);
+  assert.equal((await memorySave.json()).revision, 1);
+  assert.deepEqual(await (await fetch(`${baseUrl}/api/memories`)).json(), {
+    version: 1,
+    revision: 1,
+    memories,
+  });
 
   assert.ok(path.isAbsolute(dataDirectory));
   assert.equal((await fetch(`${baseUrl}/api/health`)).status, 200);
@@ -131,7 +137,7 @@ test("targeted conversation operations preserve legacy records and isolate mutat
   assert.equal((await fetch(`${baseUrl}/api/memories`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(memories),
+    body: JSON.stringify({ ...memories, expectedRevision: 0 }),
   })).status, 200);
 
   const oldResponse = await fetch(`${endpoint}/sakura-main`);
@@ -247,5 +253,82 @@ test("targeted conversation operations preserve legacy records and isolate mutat
   assert.equal(deleted.status, 200);
   assert.equal((await fetch(`${endpoint}/chat-a`)).status, 404);
   assert.equal((await (await fetch(`${endpoint}/sakura-main`)).json()).conversation.title, "Lumi");
-  assert.deepEqual(await (await fetch(`${baseUrl}/api/memories`)).json(), memories);
+  assert.deepEqual(await (await fetch(`${baseUrl}/api/memories`)).json(), {
+    ...memories,
+    revision: 1,
+  });
+});
+
+test("whole-store conversation PUT rejects records missing required fields", async (t) => {
+  const { baseUrl } = await startStorage(t);
+
+  // An empty store used to accept anything, so a record with no messages could
+  // be imported and only fail much later, inside the app.
+  const invalid = await fetch(`${baseUrl}/api/conversations`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      version: 1,
+      conversations: [{ id: "broken", title: "" }],
+    }),
+  });
+  assert.equal(invalid.status, 400);
+
+  const store = await (await fetch(`${baseUrl}/api/conversations`)).json();
+  assert.deepEqual(store.conversations, []);
+});
+
+test("memory writes use compare-and-swap and refuse a stale revision", async (t) => {
+  const { baseUrl } = await startStorage(t);
+  const entry = {
+    id: "cas-memory",
+    content: "first value",
+    createdAt: new Date().toISOString(),
+  };
+
+  const put = (expectedRevision, memories) => fetch(`${baseUrl}/api/memories`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ version: 1, expectedRevision, memories }),
+  });
+
+  assert.equal((await put(0, [entry])).status, 200);
+
+  // A second window still holding revision 0 must not overwrite the newer save.
+  const stale = await put(0, [{ ...entry, content: "stale overwrite" }]);
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).code, "MEMORY_REVISION_CONFLICT");
+
+  const stored = await (await fetch(`${baseUrl}/api/memories`)).json();
+  assert.equal(stored.revision, 1);
+  assert.equal(stored.memories[0].content, "first value");
+
+  assert.equal((await put(1, [{ ...entry, content: "second value" }])).status, 200);
+});
+
+test("storage failures return a generic message and log only the error shape", async (t) => {
+  const { baseUrl, dataDirectory, getErrorOutput } = await startStorage(t);
+
+  // A corrupt store makes the read throw a SyntaxError, which carries a message
+  // and a stack pointing at this machine.
+  await writeFile(
+    path.join(dataDirectory, "memory.json"),
+    "{ secret-marker: this is not json",
+    "utf8",
+  );
+
+  const response = await fetch(`${baseUrl}/api/memories`);
+  assert.equal(response.status, 500);
+  assert.deepEqual(await response.json(), { error: "Storage operation failed." });
+
+  const log = getErrorOutput();
+  assert.ok(!log.includes("secret-marker"), "the log must not echo stored content");
+
+  const line = log.split("\n").find((entry) => entry.includes("storage-error"));
+  assert.ok(line, "expected a storage-error log line");
+
+  const parsed = JSON.parse(line);
+  assert.deepEqual(Object.keys(parsed), ["event", "status", "code"]);
+  assert.equal(parsed.event, "storage-error");
+  assert.equal(parsed.status, 500);
 });

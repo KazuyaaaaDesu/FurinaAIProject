@@ -58,10 +58,10 @@ export default function SpriteViewer({
     let nextFrame = 1;
     const discoveredFrames: string[] = [];
 
-    setFrames([]);
-    setFrameIndex(0);
+    // The initial state already holds these values (empty frames, index 0, the
+    // loading message), so the effect does not reset them: setting state
+    // synchronously here only costs an extra render on mount.
     frameCountRef.current = 0;
-    setStatus("Loading Lumi's idle animation...");
 
     const loadNextFrame = () => {
       if (cancelled) return;
@@ -126,10 +126,10 @@ export default function SpriteViewer({
 
   // Advance through the discovered frames at the configured FPS.
   useEffect(() => {
-    if (frames.length <= 1) {
-      setFrameIndex(0);
-      return;
-    }
+    // No reset here: the render already indexes with `frameIndex % frames.length`,
+    // so a short frame list simply reuses index 0. Setting state synchronously in
+    // the effect only forced a second render.
+    if (frames.length <= 1) return;
 
     const interval = window.setInterval(() => {
       setFrameIndex((current) => (current + 1) % frames.length);

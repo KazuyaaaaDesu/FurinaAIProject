@@ -19,9 +19,10 @@ export function selectRestoredConversation(conversations, lastActiveId) {
     if (active) return active;
   }
 
-  const legacy = conversations.find(({ id }) => id === "sakura-main");
-  if (legacy) return legacy;
-
+  // A stale lastActiveId falls back to the most recently updated conversation.
+  // It used to prefer the legacy "sakura-main" record first, which reopened a
+  // months-old transcript even when newer conversations existed; the legacy
+  // record now competes on its own updatedAt like any other.
   return [...conversations].sort((a, b) =>
     (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""),
   )[0] ?? null;
@@ -63,4 +64,22 @@ export function findSkillByName(skills, requestedName) {
 
 export function skillLookupErrorMessage(name) {
   return `Unknown skill "${name}". Use /skills to list installed skills, or /skill to open the selector.`;
+}
+
+// Memory saves are compare-and-swap: the request carries the revision this
+// window last read, and the response is classified here so the decision can be
+// tested without rendering the app.
+export function buildMemorySaveRequest(revision, memories) {
+  return { version: 1, expectedRevision: revision, memories };
+}
+
+export function classifyMemorySaveResponse(status, payload) {
+  if (status === 409) return { kind: "conflict" };
+
+  if (status < 200 || status >= 300) return { kind: "error", status };
+
+  const revision =
+    payload && typeof payload.revision === "number" ? payload.revision : null;
+
+  return { kind: "saved", revision };
 }

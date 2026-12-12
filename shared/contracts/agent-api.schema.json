@@ -397,6 +397,7 @@
         "readOnly",
         "allowedClients",
         "timeoutMs",
+        "maxOutputBytes",
         "confirmationRequired"
       ],
       "properties": {
@@ -410,6 +411,7 @@
           "items": { "$ref": "#/$defs/clientId" }
         },
         "timeoutMs": { "type": "integer", "minimum": 1 },
+        "maxOutputBytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
         "confirmationRequired": { "type": "boolean" }
       }
     },

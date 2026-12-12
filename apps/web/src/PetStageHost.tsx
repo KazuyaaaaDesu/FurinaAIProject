@@ -4,7 +4,6 @@ import type { PointerEvent as ReactPointerEvent } from "react";
 import Live2DViewer from "./Live2DViewer";
 import SpriteViewer from "./SpriteViewer";
 import VRMViewer from "./VRMViewer";
-import type { CharacterScreenGeometry } from "./desktopStage";
 import type { PersonalityMode } from "./LumiPersonality";
 import "./PetStageHost.css";
 
@@ -407,12 +406,11 @@ export default function PetStageHost() {
     };
   }, []);
 
-  const clicked = useCallback(
-    (_geometry: CharacterScreenGeometry) => {
-      post("pet-click");
-    },
-    [],
-  );
+  // The viewer passes character geometry here, but this host only needs the
+  // fact of the click, so the parameter is not declared at all.
+  const clicked = useCallback(() => {
+    post("pet-click");
+  }, []);
 
   const cancelPendingDrag = useCallback(() => {
     pendingPointerRef.current = null;
@@ -484,19 +482,13 @@ export default function PetStageHost() {
     [cancelPendingDrag],
   );
 
-  const geometryChanged = useCallback(
-    (_geometry: CharacterScreenGeometry | null) => {
-      // Reserved for character geometry updates.
-    },
-    [],
-  );
+  const geometryChanged = useCallback(() => {
+    // Reserved for character geometry updates.
+  }, []);
 
-  const pointerInteractive = useCallback(
-    (_interactive: boolean) => {
-      // Reserved for native click-through state updates.
-    },
-    [],
-  );
+  const pointerInteractive = useCallback(() => {
+    // Reserved for native click-through state updates.
+  }, []);
 
   const characterSettings = {
     characterScale: settings.characterScale,

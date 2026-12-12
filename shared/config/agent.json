@@ -8,6 +8,14 @@
   "maxConcurrentRequests": 16,
   "ollamaUrl": "http://127.0.0.1:11434",
   "storageUrl": "http://127.0.0.1:4317",
+  "arcanatexUrl": "http://127.0.0.1:3001",
+  "arcanatexProjectRoots": [],
+  "memoryVault": {
+    "enabled": true,
+    "searchMode": "keyword",
+    "maxResults": 20,
+    "staleDays": 180
+  },
   "models": {
     "text": "llama3.1:latest",
     "vision": "qwen2.5vl:3b"
@@ -122,14 +130,15 @@
         "ambient": "shared/personality/react-ambient.md"
       },
       "channelPromptOrder": ["channel", "memory"],
+      "memorySource": "vault",
       "channelOverrides": {
         "ambient": {
           "historyLimit": 0,
           "memoryMode": "none"
         }
       },
-      "allowedSkillIds": ["general-assistant", "vision-analysis"],
-      "allowedToolIds": ["agent.get_status", "ollama.list_models"]
+      "allowedSkillIds": ["general-assistant", "vision-analysis", "arcanatex-project-documents"],
+      "allowedToolIds": ["agent.get_status", "ollama.list_models", "arcanatex.compile_check", "memory.search", "memory.get", "memory.maintain", "memory.propose_write"]
     },
     "wpf": {
       "channels": ["chat", "vision", "ambient"],
@@ -148,13 +157,15 @@
         "ambient": "shared/personality/wpf-ambient.md"
       },
       "channelPromptOrder": ["memory", "channel"],
+      "memorySource": "vault",
       "channelOverrides": {
         "ambient": {
-          "historyLimit": 0
+          "historyLimit": 0,
+          "memoryMode": "none"
         }
       },
-      "allowedSkillIds": ["general-assistant", "vision-analysis"],
-      "allowedToolIds": ["agent.get_status", "ollama.list_models"]
+      "allowedSkillIds": ["general-assistant", "vision-analysis", "arcanatex-project-documents"],
+      "allowedToolIds": ["agent.get_status", "ollama.list_models", "arcanatex.compile_check", "memory.search", "memory.get", "memory.maintain", "memory.propose_write"]
     },
     "discord": {
       "channels": ["chat", "voice"],

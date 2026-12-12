@@ -142,14 +142,19 @@ function Live2DViewer({
   const characterScaleRef = useRef(characterScale);
   const fitModelRef = useRef<(() => void) | null>(null);
 
-  // Keep the newest callbacks without restarting the PIXI application.
+  // Keep the newest callbacks without restarting the PIXI application. The refs
+  // are written in an effect rather than during render: React may render and then
+  // discard a pass, and a write from a discarded render leaves a stale callback
+  // installed for the next real interaction.
   const onPetClickRef = useRef(onPetClick);
   const onPointerInteractiveRef = useRef(onPointerInteractive);
   const onGeometryChangeRef = useRef(onCharacterGeometryChange);
 
-  onPetClickRef.current = onPetClick;
-  onPointerInteractiveRef.current = onPointerInteractive;
-  onGeometryChangeRef.current = onCharacterGeometryChange;
+  useEffect(() => {
+    onPetClickRef.current = onPetClick;
+    onPointerInteractiveRef.current = onPointerInteractive;
+    onGeometryChangeRef.current = onCharacterGeometryChange;
+  }, [onPetClick, onPointerInteractive, onCharacterGeometryChange]);
 
   const [status, setStatus] = useState("Loading Live2D…");
   const [error, setError] = useState<string | null>(null);
