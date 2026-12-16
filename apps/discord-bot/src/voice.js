@@ -27,7 +27,7 @@ import { Readable } from "node:stream";
 
 const CONNECTION_TIMEOUT_MS = 15_000;
 const SILENCE_DURATION_MS = 1_000;
-const POST_TTS_COOLDOWN_MS = 1_500;
+const POST_TTS_COOLDOWN_MS = 250;
 
 const PCM_SAMPLE_RATE = 48_000;
 const PCM_CHANNELS = 2;
@@ -71,10 +71,10 @@ const receiverCancellers = new Map();
 // Incremented whenever Lumi starts speaking. Invalidates older transcriptions.
 const voiceGenerations = new Map();
 
-const wakeStates = new Map();
+const conversationStates = new Map();
 const busyUsers = new Set();
 
-const WAKE_TIMEOUT_MS = 10_000;
+const CONVERSATION_TIMEOUT_MS = 120_000;
 
 function getVoiceGeneration(guildId) {
   return voiceGenerations.get(guildId) ?? 0;
@@ -88,6 +88,32 @@ function invalidateGuildAudio(guildId) {
   if (cancelActiveStreams) {
     cancelActiveStreams();
   }
+}
+
+// Stop speaking immediately when the user starts talking over Lumi.
+function stopPlayback(guildId) {
+  const player = voicePlayers.get(guildId);
+
+  if (player) {
+    player.stop(true);
+  }
+
+  lumiSpeaking.delete(guildId);
+  invalidateGuildAudio(guildId);
+  console.log("[Lumi Voice] Playback interrupted; listening to the user.");
+}
+
+function openConversationWindow(key) {
+  const existing = conversationStates.get(key);
+  if (existing) clearTimeout(existing);
+
+  const timer = setTimeout(() => {
+    conversationStates.delete(key);
+    console.log("[Lumi Voice] Conversation window expired.");
+  }, CONVERSATION_TIMEOUT_MS);
+
+  timer.unref?.();
+  conversationStates.set(key, timer);
 }
 
 export function configureVoiceAssistant(handler) {
@@ -366,6 +392,7 @@ async function speakInVoice(guildId, text) {
 
   // Cancel audio already being collected and invalidate pending transcriptions.
   invalidateGuildAudio(guildId);
+  const speechGeneration = getVoiceGeneration(guildId);
 
   console.log("[Lumi Voice] Microphone processing paused.");
 
@@ -395,6 +422,12 @@ async function speakInVoice(guildId, text) {
       );
     }
 
+    // The user may have interrupted while OmniVoice was generating.
+    if (getVoiceGeneration(guildId) !== speechGeneration) {
+      console.log("[Lumi Voice] Discarded TTS response after barge-in.");
+      return;
+    }
+
     const wavBuffer = Buffer.from(await response.arrayBuffer());
     const pcm = decodeWavToDiscordPcm(wavBuffer);
 
@@ -422,20 +455,23 @@ async function speakInVoice(guildId, text) {
   } catch (error) {
     throw error;
   } finally {
-    // Keep the receiver blocked briefly after playback ends.
-    console.log(
-      `[Lumi Voice] Waiting ${POST_TTS_COOLDOWN_MS}ms before listening again.`,
-    );
+    // A barge-in increments the generation; do not let this old run clear the
+    // flag for a newer response or hold the receiver longer than needed.
+    if (getVoiceGeneration(guildId) === speechGeneration) {
+      console.log(
+        `[Lumi Voice] Waiting ${POST_TTS_COOLDOWN_MS}ms before listening again.`,
+      );
 
-    await sleep(POST_TTS_COOLDOWN_MS);
+      await sleep(POST_TTS_COOLDOWN_MS);
 
-    lumiSpeaking.delete(guildId);
+      lumiSpeaking.delete(guildId);
 
-    console.log("[Lumi Voice] Microphone processing resumed.");
+      console.log("[Lumi Voice] Microphone processing resumed.");
+    }
   }
 }
 
-function normalizeTranscript(text) {
+export function normalizeTranscript(text) {
   return String(text ?? "")
     .toLowerCase()
     .normalize("NFKC")
@@ -444,7 +480,7 @@ function normalizeTranscript(text) {
     .trim();
 }
 
-function extractWakeCommand(text) {
+export function extractWakeCommand(text) {
   if (!text) return null;
 
   const original = text.trim();
@@ -483,47 +519,40 @@ function extractWakeCommand(text) {
   return null;
 }
 
+export function routeVoiceTurn(text, hasConversation = false) {
+  const clean = normalizeTranscript(text);
+  if (!clean) return { action: "ignore", prompt: "" };
+
+  const wakeCommand = extractWakeCommand(clean);
+  if (wakeCommand !== null) {
+    return wakeCommand
+      ? { action: "respond", prompt: wakeCommand }
+      : { action: "open", prompt: "" };
+  }
+
+  if (!hasConversation) return { action: "ignore", prompt: "" };
+  return { action: "respond", prompt: clean };
+}
+
 function handleTranscript(guildId, userId, transcript) {
   if (lumiSpeaking.has(guildId)) {
     console.log("[Lumi Voice] Ignored transcript during Lumi playback.");
     return;
   }
 
-  const text = normalizeTranscript(transcript);
-  if (!text) return;
-
   const key = `${guildId}:${userId}`;
-  const wakeCommand = extractWakeCommand(text);
+  const decision = routeVoiceTurn(transcript, conversationStates.has(key));
 
-  if (wakeCommand !== null) {
-    clearTimeout(wakeStates.get(key));
-    wakeStates.delete(key);
+  if (decision.action === "ignore") return;
 
-    if (wakeCommand) {
-      void runAssistant(guildId, userId, wakeCommand);
-    } else {
-      const timer = setTimeout(() => {
-        wakeStates.delete(key);
-        console.log("[Lumi Wake] Listening window expired.");
-      }, WAKE_TIMEOUT_MS);
+  openConversationWindow(key);
 
-      timer.unref?.();
-      wakeStates.set(key, timer);
-
-      void speakInVoice(guildId, "I'm listening.").catch((error) =>
-        console.error("[Lumi Wake] Acknowledgement failed:", error),
-      );
-    }
-
+  if (decision.action === "open") {
+    console.log("[Lumi Voice] Conversation window opened.");
     return;
   }
 
-  if (!wakeStates.has(key)) return;
-
-  clearTimeout(wakeStates.get(key));
-  wakeStates.delete(key);
-
-  void runAssistant(guildId, userId, text);
+  void runAssistant(guildId, userId, decision.prompt);
 }
 
 async function runAssistant(guildId, userId, prompt) {
@@ -565,6 +594,8 @@ async function runAssistant(guildId, userId, prompt) {
     console.error("[Lumi Voice] Assistant response failed:", error);
   } finally {
     busyUsers.delete(key);
+    // The reply may have taken most of the window; give the user a fresh one.
+    openConversationWindow(key);
   }
 }
 
@@ -597,12 +628,11 @@ function attachVoiceReceiver(connection, guildId, botUserId) {
   receiverCancellers.set(guildId, cancelAllActiveStreams);
 
   function onSpeakingStart(userId) {
-    if (lumiSpeaking.has(guildId)) {
-      console.log("[Lumi Voice] Ignoring incoming audio while Lumi is speaking.");
-      return;
-    }
-
     if (userId === botUserId || activeStreams.has(userId)) return;
+
+    if (lumiSpeaking.has(guildId)) {
+      stopPlayback(guildId);
+    }
 
     console.log(`[Lumi Voice] Speech detected: ${userId}`);
 
@@ -745,10 +775,10 @@ function attachVoiceReceiver(connection, guildId, botUserId) {
       receiverCancellers.delete(guildId);
     }
 
-    for (const [key, timer] of wakeStates.entries()) {
+    for (const [key, timer] of conversationStates.entries()) {
       if (key.startsWith(`${guildId}:`)) {
         clearTimeout(timer);
-        wakeStates.delete(key);
+        conversationStates.delete(key);
       }
     }
 

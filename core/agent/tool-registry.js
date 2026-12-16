@@ -2,6 +2,7 @@ import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { AgentError, isRecord, rejectUnknownKeys } from "./policies.js";
 import { readJsonCapped } from "./upstream-body.js";
+import { createSetupController } from "./local-setup.js";
 
 const MAX_ARCANATEX_SOURCE_BYTES = 100_000;
 const MAX_ARCANATEX_DIAGNOSTICS = 50;
@@ -29,6 +30,8 @@ const EMPTY_ARGUMENTS = Object.freeze({
 });
 
 export function createToolRegistry(config, fetchImpl = fetch) {
+  const setup = createSetupController({ config, fetchImpl });
+
   const definitions = new Map([
     ["agent.get_status", {
       id: "agent.get_status",
@@ -438,6 +441,64 @@ export function createToolRegistry(config, fetchImpl = fetch) {
           confidence: typeof saved.note.confidence === "string" ? saved.note.confidence.slice(0, 10) : "medium",
           revision: Number.isSafeInteger(saved.revision) ? saved.revision : 0,
         };
+      },
+    }],
+    ["local.setup", {
+      id: "local.setup",
+      description: "Report whether a local Lumi tool is installed, running and healthy, or diagnose all of them. Read-only.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          action: { type: "string" },
+          toolId: { type: "string" },
+        },
+        required: ["action"],
+        additionalProperties: false,
+      },
+      readOnly: true,
+      allowedClients: ["react", "wpf"],
+      timeoutMs: 30_000,
+      maxOutputBytes: 8192,
+      confirmationRequired: false,
+      handler: async ({ arguments: args }) => {
+        if (args.action === "doctor") {
+          const report = await setup.doctor();
+          return { action: "doctor", ...report };
+        }
+        if (args.action !== "status") {
+          throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", "action must be status or doctor.");
+        }
+        if (typeof args.toolId !== "string" || args.toolId.length === 0) {
+          throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", "toolId is required for status.");
+        }
+        return { action: "status", tool: await setup.status(args.toolId) };
+      },
+    }],
+    ["local.setup.control", {
+      id: "local.setup.control",
+      description: "Prepare, start or stop a pinned local Lumi service. Requires explicit user confirmation; only processes this tool started can be stopped.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          action: { type: "string" },
+          toolId: { type: "string" },
+        },
+        required: ["action", "toolId"],
+        additionalProperties: false,
+      },
+      readOnly: false,
+      allowedClients: ["react", "wpf"],
+      timeoutMs: 660_000,
+      maxOutputBytes: 8192,
+      confirmationRequired: true,
+      handler: async ({ signal, arguments: args }) => {
+        if (!["prepare", "start", "stop"].includes(args.action)) {
+          throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", "action must be prepare, start or stop.");
+        }
+        if (typeof args.toolId !== "string" || args.toolId.length === 0) {
+          throw new AgentError(400, "TOOL_ARGUMENTS_INVALID", "toolId is required.");
+        }
+        return setup[args.action](args.toolId, { signal });
       },
     }],
   ]);

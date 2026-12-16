@@ -168,6 +168,8 @@ test("tool discovery exposes only explicitly registered read-only handlers", () 
     "memory.get",
     "memory.maintain",
     "memory.propose_write",
+    "local.setup",
+    "local.setup.control",
   ]);
   // Discovery may expose a write tool only when it demands confirmation; every
   // other tool must be read-only.
