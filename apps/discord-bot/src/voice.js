@@ -148,8 +148,11 @@ function stopPlayback(guildId) {
     player.stop(true);
   }
 
-  lumiSpeaking.delete(guildId);
+  const wasSpeaking = lumiSpeaking.delete(guildId);
   invalidateGuildAudio(guildId);
+  // Barge-in bumps the generation, so speakInVoice's finally will not notify;
+  // release ducked features (music) here instead.
+  if (wasSpeaking) notifySpeechState(guildId, false);
   console.log("[Lumi Voice] Playback interrupted; listening to the user.");
 }
 

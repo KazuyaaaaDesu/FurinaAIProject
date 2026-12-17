@@ -71,6 +71,32 @@ export function parseYouTubeInput(rawInput) {
     if (!YOUTUBE_HOSTS.has(host)) {
       return { kind: "invalid", reason: "host", host };
     }
+
+    // Only single-video links: playlists, channels and handle pages are not
+    // handed to yt-dlp (a playlist URL could still dump many entries).
+    const path = url.pathname.toLowerCase();
+    const idOk = (value) => /^[A-Za-z0-9_-]{11}$/.test(value);
+    if (host === "youtu.be" || host === "www.youtu.be") {
+      if (!idOk(url.pathname.split("/").filter(Boolean)[0] ?? "")) {
+        return { kind: "invalid", reason: "video" };
+      }
+    } else if (path === "/watch") {
+      if (!idOk(url.searchParams.get("v") ?? "")) {
+        return {
+          kind: "invalid",
+          reason: url.searchParams.has("list") ? "playlist" : "video",
+        };
+      }
+    } else if (path.startsWith("/shorts/") || path.startsWith("/live/")) {
+      if (!idOk(url.pathname.split("/").filter(Boolean)[1] ?? "")) {
+        return { kind: "invalid", reason: "video" };
+      }
+    } else if (path.startsWith("/playlist")) {
+      return { kind: "invalid", reason: "playlist" };
+    } else {
+      return { kind: "invalid", reason: "video" };
+    }
+
     return { kind: "url", url: url.toString() };
   }
 

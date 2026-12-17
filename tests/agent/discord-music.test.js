@@ -70,6 +70,10 @@ function createFakeVoice() {
           error.userFacing = true;
           throw error;
         }
+        if (message.__switchChannel) {
+          // Switching channels destroys the old connection -> voice cleanup.
+          for (const listener of cleanupListeners) listener({ guildId: message.guild.id });
+        }
         return { connection: { id: `conn-${message.guild.id}` }, alreadyConnected: false };
       },
       getPlayer(guildId) {
@@ -99,13 +103,14 @@ function createFakeVoice() {
   };
 }
 
-function createMessage({ guildId = "guild-1", username = "tester", noVoice = false } = {}) {
+function createMessage({ guildId = "guild-1", username = "tester", noVoice = false, switchChannel = false } = {}) {
   const replies = [];
   return {
     replies,
     guild: { id: guildId },
     author: { username },
     __noVoice: noVoice,
+    __switchChannel: switchChannel,
     reply: async (text) => {
       replies.push(text);
     },
@@ -218,6 +223,11 @@ test("YouTube input parsing accepts URLs and searches, rejects unsafe links", ()
   assert.equal(parseYouTubeInput("ftp://youtube.com/watch?v=dQw4w9WgXcQ").reason, "scheme");
   assert.equal(parseYouTubeInput("https://example.com/watch?v=dQw4w9WgXcQ").reason, "host");
   assert.equal(parseYouTubeInput("   ").reason, "empty");
+  assert.equal(parseYouTubeInput("https://www.youtube.com/playlist?list=PL1234567890").reason, "playlist");
+  assert.equal(parseYouTubeInput("https://www.youtube.com/channel/UC1234567890").reason, "video");
+  assert.equal(parseYouTubeInput("https://www.youtube.com/@somechannel").reason, "video");
+  assert.equal(parseYouTubeInput("https://www.youtube.com/watch?v=short").reason, "video");
+  assert.equal(parseYouTubeInput("https://www.youtube.com/shorts/dQw4w9WgXcQ").kind, "url");
 
   const long = parseYouTubeInput(`search ${"x".repeat(400)}`);
   assert.equal(long.kind, "search");
@@ -830,5 +840,137 @@ test("yt-dlp spawn failure surfaces friendly replies and no unhandled rejection"
   await harness.controller.handleCommand(message, "play something");
   assert.match(message.replies[0], /YouTube lookup failed/);
   assert.equal(harness.ffmpegCalls().length, 0);
+  harness.controller.dispose();
+});
+
+test("play and skip during speech defer music instead of cutting off TTS", async () => {
+  const harness = createHarness({
+    metadata: (target) => (target.includes("second") ? TRACK_B : TRACK_A),
+  });
+  const message = createMessage();
+
+  // Lumi is speaking before any music exists: play must not touch the player.
+  harness.voice.setSpeaking("guild-1", true);
+  await harness.controller.handleCommand(message, "play first song");
+  assert.match(message.replies.at(-1), /I'll start playing once I'm done speaking/);
+  assert.equal(harness.ffmpegCalls().length, 0);
+  assert.equal(harness.voice.calls.getPlayer, 0);
+
+  harness.voice.setSpeaking("guild-1", false);
+  assert.equal(harness.ffmpegCalls().length, 1);
+  const player = harness.voice.players.get("guild-1");
+  assert.equal(player.played.length, 1);
+
+  // Queue a second track, then skip while speaking.
+  await harness.controller.handleCommand(message, "play second song");
+  assert.match(message.replies.at(-1), /Added \*\*Second Song\*\* .*position 1\./);
+  harness.voice.setSpeaking("guild-1", true);
+  await harness.controller.handleCommand(message, "skip");
+  assert.match(message.replies.at(-1), /Next up: \*\*Second Song\*\*.*once I'm done speaking/);
+  assert.equal(harness.ffmpegCalls().length, 1);
+  assert.equal(player.played.length, 1);
+
+  harness.voice.setSpeaking("guild-1", false);
+  assert.equal(harness.ffmpegCalls().length, 2);
+  assert.equal(player.played.length, 2);
+  harness.controller.dispose();
+});
+
+test("switching voice channels during play keeps the new session", async () => {
+  const harness = createHarness({
+    metadata: (target) => (target.includes("second") ? TRACK_B : TRACK_A),
+  });
+  const first = createMessage();
+  await harness.controller.handleCommand(first, "play first song");
+  assert.match(first.replies.at(-1), /Now playing \*\*First Song\*\*/);
+
+  // ensureConnection fires the voice-cleanup hook (old connection destroyed).
+  const switching = createMessage({ switchChannel: true });
+  await harness.controller.handleCommand(switching, "play second song");
+  assert.match(switching.replies.at(-1), /Now playing \*\*Second Song\*\*/);
+
+  await harness.controller.handleCommand(switching, "queue");
+  assert.match(switching.replies.at(-1), /Now playing: \*\*Second Song\*\*/);
+  harness.controller.dispose();
+});
+
+test("spotify playlist skips report duplicates or queue cap rather than no-match", async () => {
+  const fetchImpl = async (url) => {
+    if (url.includes("accounts.spotify.com")) return jsonResponse({ access_token: "t", expires_in: 3600 });
+    if (url.includes("/playlists/")) {
+      return jsonResponse({
+        name: "Mix",
+        items: [
+          { track: { name: "First", artists: [{ name: "A" }] } },
+          { track: { name: "Dup", artists: [{ name: "B" }] } },
+        ],
+      });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  // Both Spotify tracks resolve to the same YouTube video.
+  const harness = createHarness({
+    env: { SPOTIFY_CLIENT_ID: "cid", SPOTIFY_CLIENT_SECRET: "csecret" },
+    fetchImpl,
+    metadata: () => TRACK_A,
+  });
+  const message = createMessage();
+
+  await harness.controller.handleCommand(
+    message,
+    "spotify https://open.spotify.com/playlist/1234567890abcdefghijkl",
+  );
+  assert.match(message.replies[0], /Added 1 of 2 tracks from Spotify playlist "Mix"/);
+  assert.match(message.replies[0], /Skipped 1 \(1 already queued or over the queue cap\)/);
+  harness.controller.dispose();
+});
+
+test("spotify command with nothing added because of duplicate reports that clearly", async () => {
+  const fetchImpl = async (url) => {
+    if (url.includes("accounts.spotify.com")) return jsonResponse({ access_token: "t", expires_in: 3600 });
+    if (url.endsWith("/tracks/1234567890abcdefghijkl")) {
+      return jsonResponse({ name: "Blue Song", artists: [{ name: "Cool Artist" }] });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  const harness = createHarness({
+    env: { SPOTIFY_CLIENT_ID: "cid", SPOTIFY_CLIENT_SECRET: "csecret" },
+    fetchImpl,
+    metadata: () => TRACK_A,
+  });
+  const message = createMessage();
+
+  // First play resolves TRACK_A; the Spotify match returns the same video.
+  await harness.controller.handleCommand(message, "play first song");
+  assert.match(message.replies.at(-1), /Now playing \*\*First Song\*\*/);
+
+  await harness.controller.handleCommand(
+    message,
+    "spotify https://open.spotify.com/track/1234567890abcdefghijkl",
+  );
+  assert.match(message.replies.at(-1), /Nothing was added — that Spotify track is already queued or the queue is full\./);
+  harness.controller.dispose();
+});
+
+test("playlist and channel YouTube URLs are rejected with a clear reply", async () => {
+  const harness = createHarness();
+  const message = createMessage();
+
+  await harness.controller.handleCommand(message, "play https://www.youtube.com/playlist?list=PL1234567890");
+  assert.match(message.replies.at(-1), /playlists aren't supported/);
+
+  await harness.controller.handleCommand(message, "play https://www.youtube.com/@somechannel");
+  assert.match(message.replies.at(-1), /doesn't point to a single video/);
+
+  assert.equal(harness.metadataCalls().length, 0);
+  harness.controller.dispose();
+});
+
+test("play with a plain video link works after URL validation", async () => {
+  const harness = createHarness();
+  const message = createMessage();
+  await harness.controller.handleCommand(message, "play https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+  assert.match(message.replies.at(-1), /Now playing \*\*First Song\*\*/);
+  assert.equal(harness.metadataCalls().length, 1);
   harness.controller.dispose();
 });

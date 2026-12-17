@@ -66,6 +66,10 @@ function invalidYoutubeMessage(parsed) {
       return "Only regular http(s) YouTube links or a search phrase work.";
     case "host":
       return "I only play YouTube links here — paste a YouTube URL or a search phrase.";
+    case "playlist":
+      return "I can only play single YouTube videos or a search phrase — playlists aren't supported.";
+    case "video":
+      return "That YouTube link doesn't point to a single video. Paste a video link or a search phrase.";
     case "empty":
       return "Give me a YouTube URL or a search phrase.";
     default:
@@ -197,10 +201,21 @@ export function createMusicController(options = {}) {
       throw new MusicError("not_connected", "I'm not connected to a voice channel.");
     }
 
+    const offset = Math.max(0, Math.floor(Number(startSeconds) || 0));
+
+    // Never take the shared player while TTS is using it: stay deferred as
+    // "ducked" and let the speech-end hook start the track.
+    if (voice.isSpeaking(guildId)) {
+      stopPipeline(session);
+      session.offsetSeconds = offset;
+      session.startedAt = null;
+      session.state = "ducked";
+      return;
+    }
+
     const player = attachPlayer(guildId, session, session.connection);
     stopPipeline(session);
 
-    const offset = Math.max(0, Math.floor(Number(startSeconds) || 0));
     const pipeline = startAudioPipeline(track, {
       startSeconds: offset,
       ytdlpPath,
@@ -287,11 +302,16 @@ export function createMusicController(options = {}) {
     sessions.delete(guildId);
   }
 
+  // Joins the caller's channel or reuses it. Switching channels destroys the
+  // old connection, which clears the guild session through the cleanup hook,
+  // so always return the live session object.
   async function ensureJoined(message, session) {
     try {
       const result = await voice.ensureConnection(message);
-      session.connection = result?.connection ?? result;
-      return session.connection;
+      const connection = result?.connection ?? result;
+      const liveSession = sessions.get(message.guild.id) ?? getSession(message.guild.id);
+      liveSession.connection = connection;
+      return liveSession;
     } catch (error) {
       if (error?.userFacing) {
         throw new MusicError("voice_unavailable", error.message);
@@ -310,7 +330,7 @@ export function createMusicController(options = {}) {
 
   async function playCommand(message, argument) {
     const guildId = message.guild.id;
-    const session = getSession(guildId);
+    let session = getSession(guildId);
 
     if (!argument) {
       throw new MusicError("usage", "Usage: `!lumi play <YouTube URL or search>`.");
@@ -344,14 +364,20 @@ export function createMusicController(options = {}) {
       throw new MusicError("duplicate", "That track is already queued.");
     }
 
-    await ensureJoined(message, session);
+    session = await ensureJoined(message, session);
 
     const track = await resolveYouTube(parsed);
     const queued = { ...track, requestedBy: requesterName(message) };
     session.queue.add(queued);
 
+    const speaking = voice.isSpeaking(guildId);
     const started = await playNext(guildId, session);
-    if (started) {
+    if (started && speaking) {
+      await reply(
+        message,
+        `Added ${trackLine(queued)} — I'll start playing once I'm done speaking.`,
+      );
+    } else if (started) {
       await reply(
         message,
         `Now playing ${trackLine(queued)} — requested by ${queued.requestedBy}.`,
@@ -366,7 +392,7 @@ export function createMusicController(options = {}) {
 
   async function spotifyCommand(message, argument) {
     const guildId = message.guild.id;
-    const session = getSession(guildId);
+    let session = getSession(guildId);
 
     // Credentials absent: stop cleanly before any voice join, network or lookup.
     if (!isSpotifyConfigured(env)) {
@@ -400,16 +426,19 @@ export function createMusicController(options = {}) {
       );
     }
 
-    await ensureJoined(message, session);
+    session = await ensureJoined(message, session);
 
     const metadata = await spotify.resolveMetadata(parsed);
     const requester = requesterName(message);
     const added = [];
     let skipped = 0;
+    let skippedQueuedOrFull = 0;
+    let skippedUnmatched = 0;
 
     for (const meta of metadata.tracks) {
       if (session.queue.remaining <= 0) {
         skipped += 1;
+        skippedQueuedOrFull += 1;
         continue;
       }
       const query = spotify.buildYouTubeQuery(meta);
@@ -422,13 +451,26 @@ export function createMusicController(options = {}) {
         };
         session.queue.add(queued);
         added.push(queued);
-      } catch {
-        // One unmatched or duplicate entry should not fail the whole playlist.
+      } catch (error) {
+        // One unmatched, duplicate or over-cap entry should not fail the whole playlist.
         skipped += 1;
+        if (error instanceof MusicError && (error.code === "duplicate" || error.code === "queue_full")) {
+          skippedQueuedOrFull += 1;
+        } else {
+          skippedUnmatched += 1;
+        }
       }
     }
 
     if (added.length === 0) {
+      if (skippedQueuedOrFull === metadata.tracks.length) {
+        throw new MusicError(
+          "spotify_no_room",
+          metadata.tracks.length > 1
+            ? "Nothing was added — those Spotify tracks are already queued or the queue is full."
+            : "Nothing was added — that Spotify track is already queued or the queue is full.",
+        );
+      }
       throw new MusicError(
         "no_match",
         metadata.tracks.length > 1
@@ -437,6 +479,7 @@ export function createMusicController(options = {}) {
       );
     }
 
+    const speaking = voice.isSpeaking(guildId);
     const started = await playNext(guildId, session);
     const first = added[0];
     const matchedFrom = (meta) => {
@@ -449,13 +492,27 @@ export function createMusicController(options = {}) {
       const lines = [
         `Added ${added.length} of ${metadata.tracks.length} tracks from Spotify playlist${playlistName} as YouTube audio (matched from Spotify metadata).`,
       ];
-      if (skipped > 0) lines.push(`Skipped ${skipped} that couldn't be matched or didn't fit.`);
-      if (started) lines.push(`Now playing ${trackLine(first)}.`);
+      if (skipped > 0) {
+        const parts = [];
+        if (skippedUnmatched > 0) parts.push(`${skippedUnmatched} unmatched`);
+        if (skippedQueuedOrFull > 0) parts.push(`${skippedQueuedOrFull} already queued or over the queue cap`);
+        lines.push(`Skipped ${skipped} (${parts.join(", ")}).`);
+      }
+      if (started && speaking) {
+        lines.push(`I'll start ${trackLine(first)} once I'm done speaking.`);
+      } else if (started) {
+        lines.push(`Now playing ${trackLine(first)}.`);
+      }
       await reply(message, lines.join(" "));
       return;
     }
 
-    if (started) {
+    if (started && speaking) {
+      await reply(
+        message,
+        `Added ${trackLine(first)} — YouTube audio, matched from Spotify metadata (${matchedFrom(first.spotify)}). I'll start playing once I'm done speaking.`,
+      );
+    } else if (started) {
       await reply(
         message,
         `Now playing ${trackLine(first)} — YouTube audio, matched from Spotify metadata (${matchedFrom(first.spotify)}).`,
@@ -535,8 +592,14 @@ export function createMusicController(options = {}) {
     stopPipeline(session);
     session.queue.setCurrent(null);
 
+    const speaking = voice.isSpeaking(guildId);
     const started = await playNext(guildId, session);
-    if (started) {
+    if (started && speaking) {
+      await reply(
+        message,
+        `Skipped ${trackLine(current)}. Next up: ${trackLine(session.queue.current)} — I'll start it once I'm done speaking.`,
+      );
+    } else if (started) {
       await reply(
         message,
         `Skipped ${trackLine(current)}. Now playing ${trackLine(session.queue.current)}.`,
