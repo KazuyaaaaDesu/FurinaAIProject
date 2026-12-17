@@ -28,6 +28,9 @@ internal static class Program
 
     private static readonly List<OwnedProcess> Owned = new();
     private static readonly ConcurrentDictionary<int, bool> ReadyProcesses = new();
+    // Tool ids whose owned process actually reached readiness (stdout marker or
+    // HTTP health). A process that timed out is owned but not ready.
+    private static readonly ConcurrentDictionary<string, bool> ReadyTools = new();
 
     private sealed record OwnedProcess(string Id, Process Process);
 
@@ -481,6 +484,14 @@ internal static class Program
                 continue;
             }
 
+            if (tool.HealthMode == "stdout" && !IsValidPattern(tool.ReadyPattern))
+            {
+                // An empty or malformed pattern must never start a process that
+                // can never be verified.
+                Log($"{tool.Id}: stdout readiness needs a valid readyPattern; not started");
+                continue;
+            }
+
             var executable = tool.StartCommand[0];
             if (tool.StartWhenInstalled)
             {
@@ -516,6 +527,7 @@ internal static class Program
                 var ready = await WaitForReadyAsync(tool, process);
                 if (ready)
                 {
+                    ReadyTools[tool.Id] = true;
                     Log($"{tool.Id}: ready");
                 }
                 else if (process.HasExited)
@@ -630,6 +642,7 @@ internal static class Program
             }
             finally
             {
+                ReadyTools.TryRemove(owned.Id, out _);
                 Owned.Remove(owned);
             }
         }
@@ -650,6 +663,20 @@ internal static class Program
             }
         }
         return false;
+    }
+
+    private static bool IsValidPattern(string pattern)
+    {
+        if (string.IsNullOrWhiteSpace(pattern)) return false;
+        try
+        {
+            _ = new Regex(pattern);
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
     }
 
     // Presence only. The credential file is never opened, read or logged.
@@ -827,7 +854,14 @@ internal static class Program
         {
             if (tool.HealthMode == "stdout")
             {
-                lines.Add($"{tool.Id}: {(IsOwnedRunning(tool.Id) ? "ready (started by Lumi)" : "not running by Lumi")}");
+                var status = "not running by Lumi";
+                if (IsOwnedRunning(tool.Id))
+                {
+                    status = ReadyTools.ContainsKey(tool.Id)
+                        ? "ready (started by Lumi)"
+                        : "started by Lumi; readiness not confirmed";
+                }
+                lines.Add($"{tool.Id}: {status}");
                 continue;
             }
             lines.Add($"{tool.Id}: {(await AnyHealthyAsync(tool, 1500) ? "healthy" : "stopped")}");
@@ -887,6 +921,11 @@ internal static class Program
         var orderOk = actual.SequenceEqual(expected);
         var reverseOk = actual.Reverse().SequenceEqual(expected.Reverse());
         checks.Add(("dependency-order", orderOk && reverseOk, string.Join(" -> ", actual)));
+
+        // 1b. A stdout recipe without a usable readyPattern is refused, never matched.
+        var patternOk = !IsValidPattern("") && !IsValidPattern("[unclosed") &&
+            IsValidPattern("\\[Lumi\\] Online as");
+        checks.Add(("ready-pattern-guard", patternOk, patternOk ? "empty and malformed patterns refused" : "pattern guard failed"));
 
         // 2. Stdout readiness: the marker the Discord bot prints.
         var stubReady = new ToolSpec(

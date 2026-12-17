@@ -50,6 +50,7 @@ test("launcher --self-test passes its stub checks", { skip: SKIP }, () => {
   assert.equal(summary.ok, true);
   for (const name of [
     "dependency-order",
+    "ready-pattern-guard",
     "stdout-readiness",
     "stdout-timeout",
     "env-passthrough",
