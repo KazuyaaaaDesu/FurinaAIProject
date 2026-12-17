@@ -228,6 +228,19 @@ test("YouTube input parsing accepts URLs and searches, rejects unsafe links", ()
   assert.equal(parseYouTubeInput("https://www.youtube.com/@somechannel").reason, "video");
   assert.equal(parseYouTubeInput("https://www.youtube.com/watch?v=short").reason, "video");
   assert.equal(parseYouTubeInput("https://www.youtube.com/shorts/dQw4w9WgXcQ").kind, "url");
+  assert.equal(parseYouTubeInput("https://www.youtube.com/embed/dQw4w9WgXcQ").kind, "url");
+  assert.equal(parseYouTubeInput("https://www.youtube.com/v/dQw4w9WgXcQ").kind, "url");
+  assert.equal(parseYouTubeInput("https://www.youtube.com/live/dQw4w9WgXcQ").kind, "url");
+  assert.equal(parseYouTubeInput("https://www.youtube.com/watch/?v=dQw4w9WgXcQ").kind, "url");
+  assert.equal(parseYouTubeInput("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123").kind, "url");
+  assert.equal(
+    canonicalYouTubeUrl(parseYouTubeInput("https://www.youtube.com/shorts/dQw4w9WgXcQ")),
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+  );
+  assert.equal(
+    canonicalYouTubeUrl(parseYouTubeInput("https://www.youtube.com/embed/dQw4w9WgXcQ")),
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+  );
 
   const long = parseYouTubeInput(`search ${"x".repeat(400)}`);
   assert.equal(long.kind, "search");

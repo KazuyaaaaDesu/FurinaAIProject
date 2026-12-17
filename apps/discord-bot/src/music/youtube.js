@@ -74,10 +74,11 @@ export function parseYouTubeInput(rawInput) {
 
     // Only single-video links: playlists, channels and handle pages are not
     // handed to yt-dlp (a playlist URL could still dump many entries).
-    const path = url.pathname.toLowerCase();
+    const path = url.pathname.toLowerCase().replace(/\/+$/, "") || "/";
+    const parts = url.pathname.split("/").filter(Boolean);
     const idOk = (value) => /^[A-Za-z0-9_-]{11}$/.test(value);
     if (host === "youtu.be" || host === "www.youtu.be") {
-      if (!idOk(url.pathname.split("/").filter(Boolean)[0] ?? "")) {
+      if (!idOk(parts[0] ?? "")) {
         return { kind: "invalid", reason: "video" };
       }
     } else if (path === "/watch") {
@@ -87,8 +88,8 @@ export function parseYouTubeInput(rawInput) {
           reason: url.searchParams.has("list") ? "playlist" : "video",
         };
       }
-    } else if (path.startsWith("/shorts/") || path.startsWith("/live/")) {
-      if (!idOk(url.pathname.split("/").filter(Boolean)[1] ?? "")) {
+    } else if (/^\/(shorts|live|embed|v)\//.test(path)) {
+      if (!idOk(parts[1] ?? "")) {
         return { kind: "invalid", reason: "video" };
       }
     } else if (path.startsWith("/playlist")) {
@@ -116,13 +117,12 @@ export function canonicalYouTubeUrl(parsedInput) {
     return null;
   }
   const host = url.hostname.toLowerCase();
-  if (host === "youtu.be" || host === "www.youtu.be") {
-    const id = url.pathname.split("/").filter(Boolean)[0] ?? "";
-    return /^[A-Za-z0-9_-]{11}$/.test(id)
-      ? `https://www.youtube.com/watch?v=${id}`
-      : null;
-  }
-  const id = url.searchParams.get("v") ?? "";
+  const parts = url.pathname.split("/").filter(Boolean);
+  const id = host === "youtu.be" || host === "www.youtu.be"
+    ? parts[0] ?? ""
+    : /^\/(shorts|live|embed|v)\//i.test(url.pathname)
+      ? parts[1] ?? ""
+      : url.searchParams.get("v") ?? "";
   return /^[A-Za-z0-9_-]{11}$/.test(id)
     ? `https://www.youtube.com/watch?v=${id}`
     : null;
