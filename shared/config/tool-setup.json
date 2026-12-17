@@ -1,6 +1,25 @@
 {
   "version": 1,
+  "launchOrderNote": "Array order is the launch order; stop runs in reverse. Ollama -> storage -> agent API -> OmniVoice -> arcanaTeX -> Discord bot, then the WPF app.",
   "tools": [
+    {
+      "id": "ollama",
+      "kind": "external",
+      "version": "external",
+      "licence": "MIT",
+      "root": "",
+      "cwd": "",
+      "installCommand": [],
+      "manualInstall": "Install Ollama yourself; Lumi only starts it when the executable is already installed.",
+      "startCommands": [["ollama", "serve"]],
+      "startWhenInstalled": true,
+      "env": { "OLLAMA_HOST": "127.0.0.1:11434" },
+      "healthMode": "http",
+      "healthUrls": ["http://127.0.0.1:11434/api/tags"],
+      "networkInstall": false,
+      "healthTimeoutMs": 20000,
+      "allowedClients": ["react", "wpf"]
+    },
     {
       "id": "storage",
       "kind": "owned",
@@ -10,6 +29,7 @@
       "cwd": ".",
       "installCommand": ["cmd.exe", "/c", "npm.cmd", "install"],
       "startCommands": [["node", "services/storage/server.js"]],
+      "healthMode": "http",
       "healthUrls": ["http://127.0.0.1:4317/api/health"],
       "networkInstall": true,
       "healthTimeoutMs": 20000,
@@ -24,6 +44,7 @@
       "cwd": ".",
       "installCommand": ["cmd.exe", "/c", "npm.cmd", "install"],
       "startCommands": [["node", "services/agent-api/server.js"]],
+      "healthMode": "http",
       "healthUrls": ["http://127.0.0.1:4319/health"],
       "networkInstall": true,
       "healthTimeoutMs": 20000,
@@ -39,6 +60,7 @@
       "installCommand": [],
       "manualInstall": "Create omnivoice\\.venv and install the pinned speech modules; the setup receipt lists what is missing.",
       "startCommands": [[".\\omnivoice\\.venv\\Scripts\\python.exe", "services\\speech\\omnivoice\\omnivoice_server.py"]],
+      "healthMode": "http",
       "healthUrls": ["http://127.0.0.1:8765/health"],
       "networkInstall": false,
       "healthTimeoutMs": 300000,
@@ -53,25 +75,47 @@
       "cwd": "G:\\tools\\arcanatex",
       "installCommand": ["cmd.exe", "/c", "corepack", "pnpm", "install", "--frozen-lockfile"],
       "startCommands": [["cmd.exe", "/c", "corepack", "pnpm", "turbo", "dev", "--ui=stream"]],
+      "healthMode": "http",
       "healthUrls": ["http://127.0.0.1:3001/api/health", "http://127.0.0.1:3000"],
       "networkInstall": true,
       "healthTimeoutMs": 120000,
       "allowedClients": ["react", "wpf"]
     },
     {
-      "id": "ollama",
-      "kind": "external",
-      "version": "external",
-      "licence": "MIT",
-      "root": "",
-      "cwd": "",
+      "id": "discordBot",
+      "kind": "owned",
+      "version": "repo",
+      "licence": "private",
+      "root": ".",
+      "cwd": ".",
       "installCommand": [],
-      "manualInstall": "Install Ollama yourself; this manifest only reports its status and models.",
-      "startCommands": [],
-      "healthUrls": ["http://127.0.0.1:11434/api/tags"],
+      "manualInstall": "Create discord-bot\\.env with the bot token and the Whisper venv; the launcher never reads either.",
+      "startCommands": [["node", "apps/discord-bot/src/bot.js"]],
+      "healthMode": "stdout",
+      "readyPattern": "\\[Lumi\\] Online as",
+      "healthUrls": [],
+      "credentialPresence": "discord-bot/.env",
       "networkInstall": false,
-      "healthTimeoutMs": 5000,
+      "healthTimeoutMs": 60000,
       "allowedClients": ["react", "wpf"]
+    }
+  ],
+  "pythonEnvironments": [
+    {
+      "id": "omniVoiceVenv",
+      "interpreter": "omnivoice/.venv/Scripts/python.exe",
+      "serverScript": "services/speech/omnivoice/omnivoice_server.py",
+      "modules": ["torch", "soundfile", "omnivoice"],
+      "pinsResearched": false,
+      "pins": []
+    },
+    {
+      "id": "discordVenv",
+      "interpreter": "discord-bot/.venv/Scripts/python.exe",
+      "serverScript": "services/speech/whisper/whisper_worker.py",
+      "modules": ["faster_whisper", "ctranslate2", "av", "numpy"],
+      "pinsResearched": false,
+      "pins": []
     }
   ]
 }

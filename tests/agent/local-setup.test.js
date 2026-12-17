@@ -90,13 +90,93 @@ test("validateSetupManifest accepts the shipped manifest", async () => {
     allowedToolIds: baseConfig.allowedSetupToolIds,
   });
   assert.deepEqual(validated.tools.map((tool) => tool.id), [
-    "storage", "agentApi", "omniVoice", "arcanaTeX", "ollama",
+    "ollama", "storage", "agentApi", "omniVoice", "arcanaTeX", "discordBot",
   ]);
   // Every health URL is loopback and every command is pinned.
   for (const tool of validated.tools) {
     assert.ok(tool.healthUrls.every((url) => url.startsWith("http://127.0.0.1:")));
   }
+  // The two speech environments are declared but their pins are not researched
+  // yet, so no install may run.
+  assert.deepEqual(validated.pythonEnvironments.map((entry) => entry.id), [
+    "omniVoiceVenv", "discordVenv",
+  ]);
+  assert.ok(validated.pythonEnvironments.every((entry) => entry.pinsResearched === false));
+  const bot = validated.tools.find((tool) => tool.id === "discordBot");
+  assert.equal(bot.healthMode, "stdout");
+  assert.equal(bot.readyPattern, "\\[Lumi\\] Online as");
+  assert.equal(bot.credentialPresence, "discord-bot/.env");
+  const ollama = validated.tools.find((tool) => tool.id === "ollama");
+  assert.equal(ollama.kind, "external");
+  assert.equal(ollama.startWhenInstalled, true);
+  assert.deepEqual(ollama.env, { OLLAMA_HOST: "127.0.0.1:11434" });
 });
+
+test("readiness, env and startWhenInstalled are validated, not trusted", async () => {
+  const base = { version: 1, tools: [] };
+  const ok = validateSetupManifest({
+    ...base,
+    tools: [
+      makeTool({
+        id: "bot",
+        healthMode: "stdout",
+        readyPattern: "\\[Lumi\\] Online as",
+        healthUrls: [],
+        credentialPresence: "discord-bot/.env",
+      }),
+      makeTool({
+        id: "external",
+        kind: "external",
+        startCommands: [["ollama", "serve"]],
+        startWhenInstalled: true,
+        env: { OLLAMA_HOST: "127.0.0.1:11434" },
+      }),
+    ],
+  }, { allowedToolIds: ["bot", "external"] });
+  assert.equal(ok.tools[0].healthMode, "stdout");
+  assert.equal(ok.tools[1].startWhenInstalled, true);
+
+  const bad = [
+    { name: "unknown health mode", tool: makeTool({ healthMode: "socket" }) },
+    { name: "stdout without a pattern", tool: makeTool({ healthMode: "stdout", healthUrls: [] }) },
+    { name: "stdout with an invalid regex", tool: makeTool({ healthMode: "stdout", readyPattern: "[unclosed", healthUrls: [] }) },
+    { name: "stdout with an http url", tool: makeTool({ healthMode: "stdout", readyPattern: "ready", healthUrls: [CLOSED_URL] }) },
+    { name: "pattern without stdout", tool: makeTool({ readyPattern: "ready" }) },
+    { name: "wildcard credential path", tool: makeTool({ credentialPresence: "discord-bot/*.env" }) },
+    { name: "absolute credential path", tool: makeTool({ credentialPresence: "C:/secret/token" }) },
+    { name: "parent credential path", tool: makeTool({ credentialPresence: "../token" }) },
+    { name: "bad env name", tool: makeTool({ env: { "ollama_host": "127.0.0.1:11434" } }) },
+    { name: "wildcard env value", tool: makeTool({ env: { OLLAMA_HOST: "*:11434" } }) },
+    { name: "owned startWhenInstalled", tool: makeTool({ startCommands: [["node", "x.js"]], startWhenInstalled: true }) },
+    { name: "external start without the flag", tool: makeTool({ kind: "external", startCommands: [["ollama", "serve"]] }) },
+  ];
+  for (const entry of bad) {
+    assert.throws(
+      () => validateSetupManifest({ version: 1, tools: [entry.tool] }, { allowedToolIds: [entry.tool.id] }),
+      (error) => error.code === "SETUP_MANIFEST_INVALID",
+      entry.name,
+    );
+  }
+
+  assert.throws(
+    () => validateSetupManifest({
+      version: 1,
+      tools: [makeTool()],
+      pythonEnvironments: [{ id: "venv", interpreter: "../python.exe", serverScript: "a.py", modules: ["torch"], pinsResearched: false }],
+    }),
+    (error) => error.code === "SETUP_MANIFEST_INVALID",
+  );
+  assert.throws(
+    () => validateSetupManifest({
+      version: 1,
+      tools: [makeTool()],
+      pythonEnvironments: [{ id: "venv", interpreter: "v/python.exe", serverScript: "a.py", modules: ["torch"], pinsResearched: true, pins: ["torch==2.0.0"] }],
+    }),
+    (error) => error.code === "SETUP_MANIFEST_INVALID",
+    "researched pins need a recorded source and licence",
+  );
+});
+
 
 test("setup tools are react/wpf only, and only writes need confirmation", async (t) => {
   await withManifest(t, { version: 1, tools: [makeTool()] }, async (config) => {
@@ -292,6 +372,111 @@ test("start reports already-running when the health check passes", async (t) => 
       allowedIds: config.clientPolicies.wpf.allowedToolIds,
     });
     assert.equal(started.status, "already-running");
+  });
+});
+
+test("stdout readiness starts a stub bot, and stop only touches what it started", async (t) => {
+  const manifest = {
+    version: 1,
+    tools: [
+      makeTool({
+        id: "bot",
+        startCommands: [["node", "-e", "console.log('[Lumi] Online as stub#1'); setTimeout(() => {}, 60000)"]],
+        healthMode: "stdout",
+        readyPattern: "\\[Lumi\\] Online as",
+        healthUrls: [],
+        healthTimeoutMs: 8000,
+      }),
+      makeTool({
+        id: "mute",
+        startCommands: [["node", "-e", "setTimeout(() => {}, 60000)"]],
+        healthMode: "stdout",
+        readyPattern: "\\[Lumi\\] Online as",
+        healthUrls: [],
+        healthTimeoutMs: 1200,
+      }),
+    ],
+  };
+
+  await withManifest(t, manifest, async (config) => {
+    const registry = registryFor(config);
+    const allowedIds = config.clientPolicies.react.allowedToolIds;
+
+    const started = await registry.invoke("local.setup.control", {
+      clientId: "react",
+      arguments: { action: "start", toolId: "bot" },
+      confirmed: true,
+      allowedIds,
+    });
+    assert.equal(started.status, "started");
+    assert.equal(started.checked.ready, true);
+    assert.equal(started.checked.owned, true);
+
+    const stopped = await registry.invoke("local.setup.control", {
+      clientId: "react",
+      arguments: { action: "stop", toolId: "bot" },
+      confirmed: true,
+      allowedIds,
+    });
+    assert.equal(stopped.status, "stopped");
+
+    // A tool this controller never started is never stopped.
+    const foreign = await registry.invoke("local.setup.control", {
+      clientId: "react",
+      arguments: { action: "stop", toolId: "mute" },
+      confirmed: true,
+      allowedIds,
+    });
+    assert.equal(foreign.status, "not-owned");
+
+    // A process that never prints the ready line is killed and reported.
+    await assert.rejects(
+      registry.invoke("local.setup.control", {
+        clientId: "react",
+        arguments: { action: "start", toolId: "mute" },
+        confirmed: true,
+        allowedIds,
+      }),
+      (error) => error.status === 504 && error.code === "SETUP_HEALTH_TIMEOUT",
+    );
+  });
+});
+
+test("a missing credential file blocks the start and is never read", async (t) => {
+  const manifest = {
+    version: 1,
+    tools: [makeTool({
+      id: "needsCreds",
+      startCommands: [["node", "-e", "console.log('ready')"]],
+      healthMode: "stdout",
+      readyPattern: "ready",
+      healthUrls: [],
+      credentialPresence: `tests/.missing-credentials-${Date.now()}`,
+    })],
+  };
+
+  await withManifest(t, manifest, async (config) => {
+    const registry = registryFor(config);
+    const allowedIds = config.clientPolicies.react.allowedToolIds;
+
+    await assert.rejects(
+      registry.invoke("local.setup.control", {
+        clientId: "react",
+        arguments: { action: "start", toolId: "needsCreds" },
+        confirmed: true,
+        allowedIds,
+      }),
+      (error) => error.status === 400 && error.code === "SETUP_CREDENTIALS_MISSING",
+    );
+
+    const status = await registry.invoke("local.setup", {
+      clientId: "react",
+      arguments: { action: "status", toolId: "needsCreds" },
+      confirmed: false,
+      allowedIds,
+    });
+    assert.deepEqual(status.tool.credentials, { present: false, path: manifest.tools[0].credentialPresence });
+    assert.ok(status.tool.issues.includes("not-configured"));
   });
 });
 

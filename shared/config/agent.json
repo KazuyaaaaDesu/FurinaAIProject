@@ -17,7 +17,7 @@
     "staleDays": 180
   },
   "toolSetupManifestPath": "shared/config/tool-setup.json",
-  "allowedSetupToolIds": ["storage", "agentApi", "omniVoice", "arcanaTeX", "ollama"],
+  "allowedSetupToolIds": ["ollama", "storage", "agentApi", "omniVoice", "arcanaTeX", "discordBot"],
   "models": {
     "text": "llama3.1:latest",
     "vision": "qwen2.5vl:3b"

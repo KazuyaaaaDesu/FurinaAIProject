@@ -78,6 +78,31 @@ function Get-DotnetSdkInfo {
     return $firstFound
 }
 
+function Get-ModuleVersions {
+    param([string]$PythonPath, [string[]]$Modules)
+    $status = @{}
+    foreach ($module in $Modules) {
+        if ($module -notmatch '^[a-z][a-z0-9_]{0,63}$') { continue }
+        $present = $false
+        $version = ''
+        try {
+            & $PythonPath -c "import importlib.util,sys;sys.exit(0 if importlib.util.find_spec('$module') else 1)" 2>$null
+            $present = ($LASTEXITCODE -eq 0)
+        } catch { $present = $false }
+        if ($present) {
+            foreach ($distribution in @($module, ($module -replace '_', '-'))) {
+                if ($version) { break }
+                try {
+                    $out = & $PythonPath -c "import importlib.metadata as m;print(m.version('$distribution'))" 2>$null
+                    if ($LASTEXITCODE -eq 0 -and $out) { $version = ($out | Select-Object -First 1).ToString().Trim() }
+                } catch { }
+            }
+        }
+        $status[$module] = @{ present = $present; version = $version }
+    }
+    return $status
+}
+
 function Confirm-Step {
     param([string]$Prompt)
     if ($Yes) { return $true }
@@ -158,8 +183,11 @@ if (-not $dotnetInfo) {
     Add-Result 'dotnetSdk' $(if ($dotnetInfo.sdk10) { 'ok' } else { 'missing' }) "dotnet=$($dotnetInfo.path) sdk10=$($dotnetInfo.sdk10)"
 }
 
-# 5. Ollama (external service: status only)
+# 5. Ollama (external service: never installed here; the launcher starts it only if present)
 $ollamaUrl = 'http://127.0.0.1:11434/api/tags'
+$ollamaBinary = $null
+try { $ollamaBinary = (Get-Command ollama -ErrorAction Stop).Source } catch { }
+Add-Result 'ollamaBinary' $(if ($ollamaBinary) { 'ok' } else { 'missing' }) $(if ($ollamaBinary) { 'ollama is installed; Lumi starts it with OLLAMA_HOST=127.0.0.1:11434 when its health check fails' } else { 'ollama is not installed; Lumi skips it (install it yourself)' })
 if (Test-Health $ollamaUrl) {
     $required = @('llama3.1:latest', 'qwen2.5vl:3b')
     $present = @()
@@ -173,6 +201,12 @@ if (Test-Health $ollamaUrl) {
 } else {
     Add-Result 'ollama' 'missing' 'not running on 127.0.0.1:11434 (install or start it yourself)'
 }
+
+# 5b. Discord bot script and credential presence (the credential file is never opened or echoed)
+$botScript = Join-Path $RepoRoot 'apps\discord-bot\src\bot.js'
+Add-Result 'discordBotScript' $(if (Test-Path $botScript) { 'ok' } else { 'missing' }) 'apps\discord-bot\src\bot.js'
+$botCredential = Join-Path $RepoRoot 'discord-bot\.env'
+Add-Result 'discordBotCredentials' $(if (Test-Path $botCredential) { 'ok' } else { 'missing' }) $(if (Test-Path $botCredential) { 'discord-bot\.env is present (content never read)' } else { 'discord-bot\.env is absent; the launcher skips the bot until it exists' })
 
 # 6. arcanaTeX
 $arcana = 'G:\tools\arcanatex'
@@ -190,12 +224,53 @@ if (-not (Test-Path $arcana)) {
     Add-Result 'arcanaTeX' $status "root=$arcana version=$version node_modules=$hasModules"
 }
 
-# 7. OmniVoice and Discord speech environments (presence only)
-$venvPython = Join-Path $RepoRoot 'omnivoice\.venv\Scripts\python.exe'
-$venvPresent = Test-Path $venvPython
-Add-Result 'omniVoiceVenv' $(if ($venvPresent) { 'ok' } else { 'missing' }) $(if ($venvPresent) { 'python present' } else { 'omnivoice\.venv is absent' })
-$omniScript = Test-Path (Join-Path $RepoRoot 'services\speech\omnivoice\omnivoice_server.py')
-Add-Result 'omniVoiceScript' $(if ($omniScript) { 'ok' } else { 'missing' }) 'server script present'
+# 7. OmniVoice and Discord Python environments (presence and installed versions only)
+$pythonEnvs = @()
+if (Test-Path $manifestPath) {
+    try {
+        $setupManifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+        if ($setupManifest.pythonEnvironments) { $pythonEnvs = @($setupManifest.pythonEnvironments) }
+    } catch { }
+}
+if ($pythonEnvs.Count -eq 0) {
+    Add-Result 'pythonEnvironments' 'missing' 'the manifest lists no Python environments'
+} else {
+    foreach ($envSpec in $pythonEnvs) {
+        $interpreter = Join-Path $RepoRoot ($envSpec.interpreter -replace '/', '\')
+        $pythonPresent = Test-Path $interpreter
+        Add-Result $envSpec.id $(if ($pythonPresent) { 'ok' } else { 'missing' }) $(if ($pythonPresent) { "python present ($($envSpec.interpreter))" } else { "$($envSpec.interpreter) is absent" })
+        $serverFile = Join-Path $RepoRoot ($envSpec.serverScript -replace '/', '\')
+        Add-Result ("$($envSpec.id)Script") $(if (Test-Path $serverFile) { 'ok' } else { 'missing' }) "server script $($envSpec.serverScript)"
+        $modules = @($envSpec.modules)
+        if ($pythonPresent) {
+            $versions = Get-ModuleVersions $interpreter $modules
+            $missingModules = @()
+            $installed = @()
+            foreach ($module in $modules) {
+                if ($versions[$module].present) {
+                    $shown = $versions[$module].version
+                    if (-not $shown) { $shown = 'version-unreported' }
+                    $installed += ("$module==$shown")
+                } else {
+                    $missingModules += $module
+                }
+            }
+            if ($missingModules.Count -eq 0) {
+                Add-Result ("$($envSpec.id)Modules") 'ok' ($installed -join ', ')
+            } else {
+                Add-Result ("$($envSpec.id)Modules") 'missing' ("missing " + ($missingModules -join ', ') + $(if ($installed.Count -gt 0) { '; installed ' + ($installed -join ', ') } else { '' }))
+            }
+        }
+        # No Python package is installed until exact versions, source and licence are recorded.
+        $pinsResearched = ($envSpec.pinsResearched -eq $true)
+        $pins = @($envSpec.pins | Where-Object { $_ })
+        if ($pinsResearched -and $pins.Count -gt 0 -and $envSpec.pinSource -and $envSpec.pinLicence) {
+            Add-Result ("$($envSpec.id)Pins") 'ok' ("pins " + ($pins -join ', ') + "; source=" + $envSpec.pinSource + "; licence=" + $envSpec.pinLicence)
+        } else {
+            Add-Result ("$($envSpec.id)Pins") 'missing' 'package versions, source and licence are not recorded yet; no Python install is attempted'
+        }
+    }
+}
 
 # 8. Loopback-only upstream configuration
 if (Test-Path $configPath) {
@@ -249,6 +324,34 @@ if (Test-Path $manifestPath) {
                 command = 'cmd.exe /c npm.cmd run build'
                 cwd   = '.'
             })
+        }
+        foreach ($envSpec in $pythonEnvs) {
+            $interpreter = Join-Path $RepoRoot ($envSpec.interpreter -replace '/', '\')
+            if (Test-Path $interpreter) { continue }
+            $pinsResearched = ($envSpec.pinsResearched -eq $true)
+            $pins = @($envSpec.pins | Where-Object { $_ })
+            if ($pinsResearched -and $pins.Count -gt 0 -and $envSpec.pinSource -and $envSpec.pinLicence) {
+                $venvDir = Split-Path -Parent (Split-Path -Parent $interpreter)
+                [void]$script:plan.Add([ordered]@{
+                    id    = $envSpec.id
+                    action = 'venv'
+                    command = ('python -m venv ' + $venvDir)
+                    cwd   = '.'
+                })
+                [void]$script:plan.Add([ordered]@{
+                    id    = $envSpec.id
+                    action = 'pip'
+                    command = ($interpreter + ' -m pip install ' + ($pins -join ' '))
+                    cwd   = '.'
+                })
+            } else {
+                [void]$script:plan.Add([ordered]@{
+                    id    = $envSpec.id
+                    action = 'blocked'
+                    command = 'package versions, source and licence must be recorded before any Python install'
+                    cwd   = '.'
+                })
+            }
         }
         # Apply always runs these as the plan's smoke check (step 7).
         [void]$script:plan.Add([ordered]@{
@@ -334,6 +437,27 @@ if ((Test-Path $arcana) -and (-not $arcanaModules)) {
     Invoke-ApplyStep 'arcanaTeX install' @('cmd.exe', '/c', 'corepack', 'pnpm', 'install', '--frozen-lockfile') $arcana 'Run the pinned pnpm install for arcanaTeX? (network)'
 }
 
+# Python virtual environments: never created or filled unless exact pins, their
+# source and their licence are recorded in the manifest.
+foreach ($envSpec in $pythonEnvs) {
+    $interpreter = Join-Path $RepoRoot ($envSpec.interpreter -replace '/', '\')
+    if (Test-Path $interpreter) { continue }
+    $pinsResearched = ($envSpec.pinsResearched -eq $true)
+    $pins = @($envSpec.pins | Where-Object { $_ })
+    if (-not ($pinsResearched -and $pins.Count -gt 0 -and $envSpec.pinSource -and $envSpec.pinLicence)) {
+        [void]$applied.Add("$($envSpec.id) venv skipped: package versions, source and licence are not recorded")
+        continue
+    }
+    $venvDir = Split-Path -Parent (Split-Path -Parent $interpreter)
+    if (-not (Test-Path $venvDir)) {
+        Invoke-ApplyStep ("$($envSpec.id) venv") @('python', '-m', 'venv', $venvDir) $RepoRoot 'Create the Python virtual environment now? (local only)'
+    }
+    if (Test-Path $interpreter) {
+        $pipCommand = @($interpreter, '-m', 'pip', 'install') + $pins
+        Invoke-ApplyStep ("$($envSpec.id) pip") $pipCommand $RepoRoot ("Install the recorded pins (" + ($pins -join ', ') + ") from " + $envSpec.pinSource + "? (network; licence " + $envSpec.pinLicence + ")")
+    }
+}
+
 # Plan step 7: a short smoke test after the pinned steps.
 Invoke-ApplyStep 'npm test' @('cmd.exe', '/c', 'npm.cmd', 'test') $RepoRoot 'Run the test suite as a smoke check?'
 Invoke-ApplyStep 'npm run lint' @('cmd.exe', '/c', 'npm.cmd', 'run', 'lint') $RepoRoot 'Run the linter as a smoke check?'
@@ -359,6 +483,22 @@ $receipt += ''
 $receipt += '## Applied steps'
 $receipt += ''
 if ($applied.Count -eq 0) { $receipt += '- none' } else { foreach ($line in $applied) { $receipt += "- $line" } }
+$receipt += ''
+$receipt += '## Python environments and recorded pins'
+$receipt += ''
+if ($pythonEnvs.Count -eq 0) {
+    $receipt += '- none declared in the manifest'
+} else {
+    foreach ($envSpec in $pythonEnvs) {
+        $pinList = (@($envSpec.pins | Where-Object { $_ })) -join ', '
+        if (-not $pinList) { $pinList = 'none recorded' }
+        $pinSource = 'not recorded'
+        if ($envSpec.pinSource) { $pinSource = $envSpec.pinSource }
+        $pinLicence = 'not recorded'
+        if ($envSpec.pinLicence) { $pinLicence = $envSpec.pinLicence }
+        $receipt += ("- {0}: interpreter={1}; pinsResearched={2}; pins={3}; source={4}; licence={5}" -f $envSpec.id, $envSpec.interpreter, $envSpec.pinsResearched, $pinList, $pinSource, $pinLicence)
+    }
+}
 $receipt += ''
 $receipt += '## Failures'
 $receipt += ''
