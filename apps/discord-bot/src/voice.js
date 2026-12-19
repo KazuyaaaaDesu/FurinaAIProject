@@ -65,6 +65,56 @@ const voicePlayers = new Map();
 // Guilds where Lumi is generating or playing speech, including cooldown.
 const lumiSpeaking = new Set();
 
+// Music (and other features) observe speech start/end so they can duck and resume.
+const speechStateListeners = new Set();
+const voiceCleanupListeners = new Set();
+
+export function onSpeechStateChange(listener) {
+  if (typeof listener !== "function") {
+    throw new TypeError("onSpeechStateChange expects a listener function.");
+  }
+  speechStateListeners.add(listener);
+  return () => speechStateListeners.delete(listener);
+}
+
+export function onVoiceCleanup(listener) {
+  if (typeof listener !== "function") {
+    throw new TypeError("onVoiceCleanup expects a listener function.");
+  }
+  voiceCleanupListeners.add(listener);
+  return () => voiceCleanupListeners.delete(listener);
+}
+
+function notifySpeechState(guildId, speaking) {
+  for (const listener of speechStateListeners) {
+    try {
+      listener({ guildId, speaking });
+    } catch (error) {
+      console.error("[Lumi Voice] Speech state listener failed:", error);
+    }
+  }
+}
+
+function notifyVoiceCleanup(guildId) {
+  for (const listener of voiceCleanupListeners) {
+    try {
+      listener({ guildId });
+    } catch (error) {
+      console.error("[Lumi Voice] Cleanup listener failed:", error);
+    }
+  }
+}
+
+export function isLumiSpeaking(guildId) {
+  return lumiSpeaking.has(guildId);
+}
+
+function userFacingError(message) {
+  const error = new Error(message);
+  error.userFacing = true;
+  return error;
+}
+
 // Active voice receiver sessions, allowing playback to cancel recordings.
 const receiverCancellers = new Map();
 
@@ -98,8 +148,11 @@ function stopPlayback(guildId) {
     player.stop(true);
   }
 
-  lumiSpeaking.delete(guildId);
+  const wasSpeaking = lumiSpeaking.delete(guildId);
   invalidateGuildAudio(guildId);
+  // Barge-in bumps the generation, so speakInVoice's finally will not notify;
+  // release ducked features (music) here instead.
+  if (wasSpeaking) notifySpeechState(guildId, false);
   console.log("[Lumi Voice] Playback interrupted; listening to the user.");
 }
 
@@ -334,26 +387,9 @@ function decodeWavToDiscordPcm(wavBuffer) {
   return output;
 }
 
-async function speakInVoice(guildId, text) {
-  const spokenText = String(text ?? "").trim().slice(0, 1200);
-
-  if (!spokenText) {
-    console.warn("[Lumi TTS] Skipped empty speech text.");
-    return;
-  }
-
-  const connection = getVoiceConnection(guildId);
-
-  if (!connection) {
-    throw new Error("Lumi is no longer connected to voice.");
-  }
-
-  if (connection.state.status !== VoiceConnectionStatus.Ready) {
-    throw new Error(
-      `Discord voice connection is not ready: ${connection.state.status}`,
-    );
-  }
-
+// One shared AudioPlayer per guild: TTS and music use the same player so a
+// single voice connection is kept.
+export function getOrCreateVoicePlayer(connection, guildId) {
   let player = voicePlayers.get(guildId);
 
   if (!player) {
@@ -383,12 +419,38 @@ async function speakInVoice(guildId, text) {
     voicePlayers.set(guildId, player);
   }
 
+  return player;
+}
+
+async function speakInVoice(guildId, text) {
+  const spokenText = String(text ?? "").trim().slice(0, 1200);
+
+  if (!spokenText) {
+    console.warn("[Lumi TTS] Skipped empty speech text.");
+    return;
+  }
+
+  const connection = getVoiceConnection(guildId);
+
+  if (!connection) {
+    throw new Error("Lumi is no longer connected to voice.");
+  }
+
+  if (connection.state.status !== VoiceConnectionStatus.Ready) {
+    throw new Error(
+      `Discord voice connection is not ready: ${connection.state.status}`,
+    );
+  }
+
+  const player = getOrCreateVoicePlayer(connection, guildId);
+
   console.log(
     `[Lumi TTS] Sending text to OmniVoice: ${spokenText.slice(0, 160)}`,
   );
 
   // Block voice processing immediately, before TTS generation begins.
   lumiSpeaking.add(guildId);
+  notifySpeechState(guildId, true);
 
   // Cancel audio already being collected and invalidate pending transcriptions.
   invalidateGuildAudio(guildId);
@@ -465,6 +527,7 @@ async function speakInVoice(guildId, text) {
       await sleep(POST_TTS_COOLDOWN_MS);
 
       lumiSpeaking.delete(guildId);
+      notifySpeechState(guildId, false);
 
       console.log("[Lumi Voice] Microphone processing resumed.");
     }
@@ -792,6 +855,8 @@ function attachVoiceReceiver(connection, guildId, botUserId) {
       voicePlayers.delete(guildId);
     }
 
+    notifyVoiceCleanup(guildId);
+
     console.log(`[Lumi Voice] Receiver stopped for guild ${guildId}`);
   }
 
@@ -804,22 +869,18 @@ function attachVoiceReceiver(connection, guildId, botUserId) {
   console.log(`[Lumi Voice] PCM receiver ready for guild ${guildId}`);
 }
 
-export async function joinLumiVoice(message) {
+// Join the caller's voice channel, or reuse the connection if Lumi is already
+// there. Throws a userFacing error for anything the user can fix.
+export async function ensureLumiConnection(message) {
   const guild = message.guild;
   const userChannel = message.member?.voice?.channel;
 
   if (!userChannel) {
-    await message.reply(
-      "Join a voice channel first, then ask me to join.",
-    );
-    return;
+    throw userFacingError("Join a voice channel first, then ask me to join.");
   }
 
   if (userChannel.type !== ChannelType.GuildVoice) {
-    await message.reply(
-      "For now, I can only join regular voice channels.",
-    );
-    return;
+    throw userFacingError("For now, I can only join regular voice channels.");
   }
 
   const botMember = guild.members.me ?? await guild.members.fetchMe();
@@ -831,19 +892,13 @@ export async function joinLumiVoice(message) {
       PermissionFlagsBits.Speak,
     ])
   ) {
-    await message.reply(
-      "I need Connect and Speak permissions in that channel.",
-    );
-    return;
+    throw userFacingError("I need Connect and Speak permissions in that channel.");
   }
 
   let connection = getVoiceConnection(guild.id);
 
   if (connection?.joinConfig.channelId === userChannel.id) {
-    await message.reply(
-      "I'm already connected to your voice channel.",
-    );
-    return;
+    return { connection, alreadyConnected: true, channel: userChannel };
   }
 
   if (connection) connection.destroy();
@@ -869,16 +924,39 @@ export async function joinLumiVoice(message) {
 
     attachVoiceReceiver(connection, guild.id, botMember.id);
 
-    await message.reply(
-      `Connected to **${userChannel.name}**. Say "Hey Lumi" when you want to talk.`,
-    );
+    return { connection, alreadyConnected: false, channel: userChannel };
   } catch (error) {
     console.error("[Lumi Voice] Failed to join:", error);
 
     connection?.destroy();
 
-    await message.reply(
+    throw userFacingError(
       "I couldn't connect to that voice channel. Check my permissions and try again.",
+    );
+  }
+}
+
+export async function joinLumiVoice(message) {
+  try {
+    const { alreadyConnected, channel } = await ensureLumiConnection(message);
+
+    if (alreadyConnected) {
+      await message.reply("I'm already connected to your voice channel.");
+      return;
+    }
+
+    await message.reply(
+      `Connected to **${channel.name}**. Say "Hey Lumi" when you want to talk.`,
+    );
+  } catch (error) {
+    if (!error?.userFacing) {
+      console.error("[Lumi Voice] Join failed:", error);
+    }
+
+    await message.reply(
+      error?.userFacing
+        ? error.message
+        : "I couldn't connect to that voice channel. Check my permissions and try again.",
     );
   }
 }

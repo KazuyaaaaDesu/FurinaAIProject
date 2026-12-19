@@ -18,6 +18,8 @@ const {
   joinLumiVoice,
   leaveLumiVoice,
 } = await import("./voice.js");
+const { createMusicController } = await import("./music/player.js");
+const music = createMusicController();
 const MAX_HISTORY_MESSAGES = 20;
 
 const histories = new Map();
@@ -82,6 +84,9 @@ const client = new Client({
 client.once("ready", () => {
   console.log(`[Lumi] Online as ${client.user.tag}`);
   console.log('[Lumi] Voice commands: "!lumi join" and "!lumi leave".');
+  console.log(
+    "[Lumi] Music commands: !lumi play / spotify / pause / resume / skip / stop / queue.",
+  );
 });
 
 client.on("messageCreate", async (message) => {
@@ -101,6 +106,7 @@ client.on("messageCreate", async (message) => {
   }
 
   if (isCommand && /^leave$/i.test(commandText)) {
+    music.clearGuild(message.guild.id);
     await leaveLumiVoice(message);
     return;
   }
@@ -108,6 +114,10 @@ client.on("messageCreate", async (message) => {
   if (isCommand && /^reset$/i.test(commandText)) {
     resetTextHistory(histories, message.guild.id, message.author.id);
     await message.reply("I've cleared our conversation history.");
+    return;
+  }
+
+  if (isCommand && (await music.handleCommand(message, commandText))) {
     return;
   }
 
